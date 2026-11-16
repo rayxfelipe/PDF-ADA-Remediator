@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import html
 import sys
+import tempfile
 import webbrowser
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -14,7 +15,6 @@ from pypdf import PdfReader, PdfWriter
 from pypdf.generic import BooleanObject, DictionaryObject, IndirectObject, NameObject, TextStringObject
 
 from pdf_accessibility_audit import (
-    ACROBAT_RULE_IDS,
     AuditReport,
     BCP47_PATTERN,
     DISCLAIMER,
@@ -55,7 +55,6 @@ class RemediationItem:
     automation: str
     automation_reason: str
     evidence_needed: str
-    human_action: str
 
 
 @dataclass(frozen=True)
@@ -65,7 +64,6 @@ class RemediationCapability:
     classification: str
     reason: str
     evidence_needed: str
-    human_action: str
 
 
 @dataclass(frozen=True)
@@ -113,20 +111,12 @@ EVIDENCE_DEPENDENT_RULES = {
     "ACR-PAGE-003",
     "ACR-FORM-002",
 }
-MANUAL_ONLY_RULES = {
+OUT_OF_SCOPE_RULES = {
     "ACR-DOC-001",
-    "ACR-DOC-002",
-    "ACR-DOC-008",
-    "ACR-DOC-009",
-    "ACR-PAGE-004",
-    "ACR-PAGE-005",
     "ACR-PAGE-006",
     "ACR-PAGE-007",
     "ACR-PAGE-008",
-    "ACR-TABLE-004",
-    "ACR-TABLE-005",
 }
-PROHIBITED_AUTOMATION_RULES = set(ACROBAT_RULE_IDS) - EVIDENCE_DEPENDENT_RULES - MANUAL_ONLY_RULES
 EVIDENCE_REQUIREMENTS = {
     "ACR-DOC-003": "A structure tree and parent tree must exist, and every page must pass marked-content coverage.",
     "ACR-DOC-005": "High-confidence extracted-language evidence must identify the document's primary language.",
@@ -135,14 +125,6 @@ EVIDENCE_REQUIREMENTS = {
     "ACR-PAGE-003": "The document must have a complete structure tree and verified marked-content coverage before structure-based tab order can be enabled.",
     "ACR-FORM-002": "Every missing or invalid tooltip must have an existing /Contents value that passes label validation; /TM is not a label.",
 }
-
-if (
-    EVIDENCE_DEPENDENT_RULES
-    | MANUAL_ONLY_RULES
-    | PROHIBITED_AUTOMATION_RULES
-) != set(ACROBAT_RULE_IDS):
-    raise RuntimeError("The remediation policy must classify every audit rule.")
-
 
 def _resolve(value: Any) -> Any:
     while isinstance(value, IndirectObject):
@@ -286,20 +268,20 @@ def _structure_language_candidates(
 def _base_remediation_policy(check_id: str) -> tuple[str, str, str]:
     if check_id in EVIDENCE_DEPENDENT_RULES:
         return (
-            "evidence_dependent",
+            "automatic_deterministic",
             "This remediator changes the PDF only when existing document evidence makes the edit unambiguous.",
             EVIDENCE_REQUIREMENTS[check_id],
         )
-    if check_id in MANUAL_ONLY_RULES:
+    if check_id in OUT_OF_SCOPE_RULES:
         return (
-            "manual_only",
-            "This requirement needs a qualified external process or human review that this remediator does not perform.",
-            "Independent validation, rendered or interactive review, or author confirmation is required.",
+            "out_of_scope",
+            "This release does not alter access restrictions or execute interactive PDF behavior.",
+            "Authorized security settings or an interactive execution environment are required.",
         )
     return (
-        "prohibited",
-        "Automatic repair is prohibited because it would create or reinterpret document semantics.",
-        "Author-supplied intent and a qualified human review are required before editing the structure or content.",
+        "not_yet_implemented",
+        "A repair for this check is not implemented in this release; it is not prohibited.",
+        "A validated repair implementation and the required content or structural evidence are needed.",
     )
 
 
@@ -310,27 +292,22 @@ def _remediation_capabilities(
     planned_rules = {item.rule_id for item in plan}
     capabilities: list[RemediationCapability] = []
     for finding in before.findings:
+        classification, reason, evidence_needed = _base_remediation_policy(finding.check_id)
         if finding.status == "pass":
-            classification = "no_change_needed"
             reason = "The deterministic source check already passes."
             evidence_needed = "No additional remediation evidence is needed."
         elif finding.status == "not_applicable":
-            classification = "not_applicable"
             reason = "The audited document does not contain content to which this check applies."
             evidence_needed = "No remediation evidence is needed unless the document content changes."
         elif finding.check_id in planned_rules:
-            classification = "automatic_available"
             reason = "The document contains all evidence required for a bounded deterministic repair."
             evidence_needed = EVIDENCE_REQUIREMENTS[finding.check_id]
-        else:
-            classification, reason, evidence_needed = _base_remediation_policy(finding.check_id)
         capabilities.append(RemediationCapability(
             finding.check_id,
             finding.requirement,
             classification,
             reason,
             evidence_needed,
-            finding.remediation,
         ))
     return capabilities
 
@@ -488,7 +465,6 @@ def _remediation_items(
             status = "out_of_scope"
             details = (
                 f"{capability.reason} Evidence needed: {capability.evidence_needed} "
-                f"Human action: {capability.human_action}"
             )
         elif original.status == "pass" and updated.status == "pass":
             status = "passed"
@@ -501,7 +477,6 @@ def _remediation_items(
             details = (
                 f"Not safely remediated automatically. {updated.details} "
                 f"{capability.reason} Evidence needed: {capability.evidence_needed} "
-                f"Human action: {capability.human_action}"
             )
         items.append(RemediationItem(
             original.check_id,
@@ -512,7 +487,6 @@ def _remediation_items(
             capability.classification,
             capability.reason,
             capability.evidence_needed,
-            capability.human_action,
         ))
     return items
 
@@ -524,6 +498,11 @@ def _verify_remediation(
 ) -> None:
     if after.page_count != before.page_count:
         raise ValueError("Verification failed because remediation changed the page count.")
+    if plan:
+        if before.evidence["text_extraction_errors"] or after.evidence["text_extraction_errors"]:
+            raise ValueError("Text-preservation verification could not be completed.")
+        if before.evidence["extracted_text_sha256"] != after.evidence["extracted_text_sha256"]:
+            raise ValueError("Verification failed because remediation changed extracted text.")
     after_by_id = {item.check_id: item for item in after.findings}
     regressions = [
         item.check_id
@@ -579,29 +558,28 @@ def remediate_pdf(
 
     plan = _build_remediation_plan(reader, before, source, default_language.strip())
     destination.parent.mkdir(parents=True, exist_ok=True)
-    if plan:
-        writer = PdfWriter()
-        writer.clone_document_from_reader(reader)
-        _apply_plan(writer, plan)
-        with destination.open("wb") as stream:
-            writer.write(stream)
-    else:
-        destination.write_bytes(source_bytes)
-
-    after = audit_pdf(destination)
-    _verify_remediation(before, after, plan)
-    follow_up_reader = PdfReader(str(destination), strict=False)
-    follow_up_plan = _build_remediation_plan(
-        follow_up_reader,
-        after,
-        destination,
-        default_language.strip(),
-    )
-    if follow_up_plan:
-        raise ValueError(
-            "Verification failed because a second remediation pass would make additional changes: "
-            + ", ".join(item.action_id for item in follow_up_plan)
+    with tempfile.TemporaryDirectory(prefix=".remediator-", dir=destination.parent) as folder:
+        candidate = Path(folder) / destination.name
+        if plan:
+            writer = PdfWriter()
+            writer.clone_document_from_reader(reader)
+            _apply_plan(writer, plan)
+            with candidate.open("wb") as stream:
+                writer.write(stream)
+        else:
+            candidate.write_bytes(source_bytes)
+        after = audit_pdf(candidate)
+        _verify_remediation(before, after, plan)
+        follow_up_reader = PdfReader(str(candidate), strict=False)
+        follow_up_plan = _build_remediation_plan(
+            follow_up_reader, after, candidate, default_language.strip(),
         )
+        if follow_up_plan:
+            raise ValueError(
+                "Verification failed because a second remediation pass would make additional changes: "
+                + ", ".join(item.action_id for item in follow_up_plan)
+            )
+        candidate.replace(destination)
 
     after_by_id = {item.check_id: item for item in after.findings}
     actions = [
@@ -619,12 +597,10 @@ def remediate_pdf(
     remediation_summary = {
         status: sum(item.classification == status for item in capabilities)
         for status in (
-            "automatic_available",
-            "evidence_dependent",
-            "manual_only",
-            "prohibited",
-            "no_change_needed",
-            "not_applicable",
+            "automatic_deterministic",
+            "automatic_llm",
+            "not_yet_implemented",
+            "out_of_scope",
         )
     }
     items = _remediation_items(before, after, capabilities)
@@ -639,11 +615,12 @@ def remediate_pdf(
         {"stage": "Post-remediation audit", "status": "Complete", "details": f"SHA-256 {output_sha256}; {after.summary.get('fail', 0)} deterministic failures remain"},
         {"stage": "No-regression verification", "status": "Passed", "details": "Page count was preserved and no existing deterministic pass regressed"},
         {"stage": "Idempotence verification", "status": "Passed", "details": "A second remediation plan contains no additional changes"},
+        {"stage": "Text-preservation verification", "status": "Passed", "details": "Extracted text was unchanged, or source bytes were preserved without edits; rendered pixels were not compared"},
         {"stage": "Additional-review coverage", "status": "Disclosed" if wcag_summary.get("additional_review", 0) else "None", "details": f"{wcag_summary.get('additional_review', 0)} criteria require review beyond their automated result"},
         {"stage": "WCAG 2.1 AA determination", "status": "Incomplete" if determination.startswith("Incomplete") else "Ready for review", "details": determination},
     ]
     return RemediationReport(
-        schema_version=6,
+        schema_version=7,
         source_file=source.name,
         source_sha256=source_sha256,
         remediated_file=destination.name,
@@ -687,12 +664,10 @@ def write_remediation_html(
         "not_applicable": "N/A or skipped",
     }
     capability_labels = {
-        "automatic_available": "Automatic repair available",
-        "evidence_dependent": "Needs document evidence",
-        "manual_only": "Manual or external process",
-        "prohibited": "Automatic repair prohibited",
-        "no_change_needed": "Already passes",
-        "not_applicable": "Not applicable",
+        "automatic_deterministic": "Deterministic repair (requires evidence)",
+        "automatic_llm": "LLM repair available",
+        "not_yet_implemented": "Repair not yet implemented",
+        "out_of_scope": "Outside current repair scope",
     }
     rows = "".join(
         f"""<article class="finding {e(item.status)}"><div class="finding-head"><span class="badge">{e(labels[item.status])}</span><span class="check-id">{e(item.check_id)}</span></div><h4>{e(item.requirement)}</h4><p><strong>Source requirement:</strong> {e(item.source_requirement)}</p><p><strong>Automation classification:</strong> {e(capability_labels[item.automation])}</p><p>{e(item.details)}</p></article>"""
@@ -711,7 +686,7 @@ def write_remediation_html(
         for item in report.wcag_results
     )
     capability_rows = "".join(
-        f"""<tr><th scope="row"><code>{e(item.check_id)}</code></th><td>{e(item.requirement)}</td><td><span class="result-label result-{e(item.classification)}">{e(capability_labels[item.classification])}</span></td><td>{e(item.reason)}</td><td>{e(item.evidence_needed)}</td><td>{e(item.human_action)}</td></tr>"""
+        f"""<tr><th scope="row"><code>{e(item.check_id)}</code></th><td>{e(item.requirement)}</td><td><span class="result-label result-{e(item.classification)}">{e(capability_labels[item.classification])}</span></td><td>{e(item.reason)}</td><td>{e(item.evidence_needed)}</td></tr>"""
         for item in report.capabilities
     )
     download = f'<a class="button" href="{e(download_url, quote=True)}" download>Download remediated PDF</a>' if download_url else ""
@@ -749,16 +724,14 @@ def write_remediation_html(
 <div class="report-card"><table class="policy-table"><caption>WCAG 2.1 Level AA results before and after remediation</caption><thead><tr><th scope="col">Criterion</th><th scope="col">Requirement</th><th scope="col">Before</th><th scope="col">After</th><th scope="col">Coverage</th><th scope="col">Completion</th><th scope="col">Rationale / techniques</th><th scope="col">Application checks</th></tr></thead><tbody>{wcag_rows}</tbody></table></div>
 </section>
 <section id="capabilities" class="report-section" aria-labelledby="capabilities-heading"><h3 id="capabilities-heading">Checker-to-remediator coverage</h3>
-<p>This inventory classifies every deterministic check. Automatic repair is offered only when the PDF already contains enough evidence to make a bounded change without inventing content or semantics.</p>
+<p>This inventory describes repair capabilities, not the number of applicable failures or applied actions. Deterministic repairs run only when their evidence requirements are met. LLM repairs are not implemented in this release.</p>
 <div class="report-kpis">
-<div class="report-card report-kpi pass"><strong>{report.remediation_summary.get('automatic_available', 0)}</strong><span>Automatic repairs</span></div>
-<div class="report-card report-kpi"><strong>{report.remediation_summary.get('evidence_dependent', 0)}</strong><span>Need evidence</span></div>
-<div class="report-card report-kpi manual"><strong>{report.remediation_summary.get('manual_only', 0)}</strong><span>Manual or external</span></div>
-<div class="report-card report-kpi fail"><strong>{report.remediation_summary.get('prohibited', 0)}</strong><span>Automation prohibited</span></div>
-<div class="report-card report-kpi pass"><strong>{report.remediation_summary.get('no_change_needed', 0)}</strong><span>Already pass</span></div>
-<div class="report-card report-kpi"><strong>{report.remediation_summary.get('not_applicable', 0)}</strong><span>Not applicable</span></div>
+<div class="report-card report-kpi pass"><strong>{report.remediation_summary.get('automatic_deterministic', 0)}</strong><span>Deterministic capabilities</span></div>
+<div class="report-card report-kpi"><strong>{report.remediation_summary.get('automatic_llm', 0)}</strong><span>LLM capabilities available</span></div>
+<div class="report-card report-kpi"><strong>{report.remediation_summary.get('not_yet_implemented', 0)}</strong><span>Not yet implemented</span></div>
+<div class="report-card report-kpi manual"><strong>{report.remediation_summary.get('out_of_scope', 0)}</strong><span>Outside repair scope</span></div>
 </div>
-<div class="report-card"><table class="policy-table"><caption>Checker-to-remediator coverage</caption><thead><tr><th scope="col">Check</th><th scope="col">Requirement</th><th scope="col">Classification</th><th scope="col">Why</th><th scope="col">Evidence needed</th><th scope="col">Human action</th></tr></thead><tbody>{capability_rows}</tbody></table></div>
+<div class="report-card"><table class="policy-table"><caption>Checker-to-remediator coverage</caption><thead><tr><th scope="col">Check</th><th scope="col">Requirement</th><th scope="col">Classification</th><th scope="col">Why</th><th scope="col">Evidence needed</th></tr></thead><tbody>{capability_rows}</tbody></table></div>
 </section>
 <section id="actions" class="report-section" aria-labelledby="actions-heading"><h3 id="actions-heading">Verified actions</h3><div class="report-card action"><ul>{action_rows}</ul></div></section>
 <section id="verification" class="report-section" aria-labelledby="verification-heading"><h3 id="verification-heading">Verification identity</h3>

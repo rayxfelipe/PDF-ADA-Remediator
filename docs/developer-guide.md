@@ -41,8 +41,8 @@ Every remediation report includes:
 - Planned and verified actions
 - Rule-level outcomes
 - A checker-to-remediator coverage inventory for all 34 deterministic checks
-- Explicit automatic, evidence-dependent, manual/external, prohibited, already-passing, and not-applicable remediation classifications
-- The evidence missing from each unfixed item and the human action required
+- Capability classifications: `automatic_deterministic`, `automatic_llm`, `not_yet_implemented`, and `out_of_scope`
+- The evidence missing from each unfixed item; no mandatory human-review queue or sign-off workflow
 - Explicit out-of-scope outcomes
 - A complete WCAG 2.1 Level A/AA coverage matrix
 - Explicit mappings from WCAG criteria to deterministic application checks
@@ -79,7 +79,9 @@ The remediator currently applies only these deterministic changes:
 - Set `/MarkInfo /Marked` only when a structure tree, parent tree, existing structure elements, and marked-content coverage on every page already prove that the document is tagged.
 - Normalize invalid structure-element language tags only when their language identity is unambiguous, such as `en_US` to `en-US`.
 
-Every remediation run rejects an output if the page count changes, an existing deterministic pass regresses, an applied action does not verify as passing, or a second remediation plan would make additional changes. When no safe action is available, the source bytes are copied unchanged.
+Every remediation run rejects an output if the page count changes, extracted text changes, an existing deterministic pass regresses, an applied action does not verify as passing, or a second remediation plan would make additional changes. When no safe action is available, the source bytes are copied unchanged. Candidates are verified in a temporary directory on the destination filesystem and atomically replace the destination only on success. Browser report generation also completes before replacing the previous output. A failed replacement upload leaves the previous session and download intact.
+
+These are not pixel-preservation checks. Render comparisons remain planned alongside the future vision-rendering component. Capability counts describe implemented or planned repair areas, not applicable failures or applied actions; `automatic_llm` is zero in this release.
 
 The remediator does not:
 
@@ -97,13 +99,17 @@ Human and assistive-technology review remains necessary for semantic quality, re
 
 ### Current validation behavior
 
-The checker and Azure pilot are now 2.4.1 (ruleset 2026.11.1). Partial-coverage criterion passes are explicitly labeled **Pass (partial coverage)** in both reports. Bookmarks can satisfy multi-page bypass-navigation prerequisites, any image-only page fails the image-only check even in a mixed document, and placeholder/filename titles and field labels are rejected more strictly.
+The source checker is 2.4.2 (ruleset 2026.11.2, schema 7). The deployment evidence below identifies the verified hosted build. Partial-coverage criterion passes are explicitly labeled **Pass (partial coverage)** in both reports. Bookmarks can satisfy multi-page bypass-navigation prerequisites, any image-only page fails the image-only check even in a mixed document, and placeholder/filename titles and field labels are rejected more strictly.
+
+Image inventory counts painted occurrences, including nested Form XObjects and inline images, rather than unused resource entries. `images`, `informative_images`, and `artifact_images` distinguish total painted occurrences from non-Artifact and explicitly decorative content. Existing Artifact markings exclude those images from the Figure-alt requirement, not from scanned-page detection. Figure alternatives must contain 4-1000 characters, include letters, and not be generic placeholders or filenames. These syntactic validators do not establish description accuracy. Malformed image-content inspection is reported as an input error, not silently counted as zero.
+
+The audit records `extracted_text_sha256` over length-delimited, untrimmed page text, plus `text_extraction_errors`. Repairs compare those audit fingerprints rather than extracting text again. If extraction is incomplete, a changed candidate is rejected instead of claiming text preservation.
 
 Title validation rejects technical filename identifiers even after a PDF is renamed. Unlike a blanket filename-stem rejection, a descriptive title may match a descriptive filename; this avoids filename-dependent results and follows PDF18's descriptive-title requirement.
 
 Language detection normalizes regional detector codes and rejects script-inconsistent CJK results. Inconclusive Chinese detection does not invent a language: a missing `/Lang` remains a failure.
 
-LLM-generated alt text, semantic tagging, generated titles, OCR, broader machine checks, stronger independent PDF validation, and revised remediation capability classifications are not implemented. The application performs no model calls. A strict-parser pass is only partial structural-validation coverage; reading-order semantics are not verified. See the [planned capabilities](../README.md#whats-next) for the next development direction.
+LLM-generated alt text, semantic tagging, generated titles, OCR, broader machine checks, and stronger independent PDF validation are not implemented. The application performs no model calls. A strict-parser pass is only partial structural-validation coverage; reading-order semantics are not verified. See the [planned capabilities](../README.md#whats-next) for the next development direction.
 
 ## Requirements
 
@@ -117,6 +123,17 @@ Install dependencies:
 ```powershell
 python -m pip install -r requirements.txt
 ```
+
+For release validation, use stable Python 3.12, matching the production minor version, rather than a prerelease interpreter:
+
+```powershell
+py -3.12 -m venv .venv-release
+.\.venv-release\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv-release\Scripts\python.exe -B -m unittest -v
+.\.venv-release\Scripts\python.exe -m pip check
+```
+
+Workspace settings default to that environment for Python and the alternative Functions tasks. If VS Code has cached another selection, select the release interpreter explicitly. The ignored environment is local only. `pypdf==6.21.4`, `langdetect==1.0.9`, and `six==1.17.0` pin the PDF/detection baseline; other dependencies retain their existing bounded ranges, so this is not a full dependency lock. Record the actual runtime/dependency versions and deploy an immutable tested image.
 
 ## Run the browser workflow
 
@@ -235,7 +252,7 @@ The deployment uses the existing App Service managed identity for ACR access. No
 The Azure Functions workflow does not call or depend on another checker application. The current pilot endpoint above uses the standalone App Service workflow rather than this Functions entry point.
 Job blobs include an expiration timestamp. The [storage lifecycle policy](../.azure/storage-lifecycle-policy.json) is configured to delete job blobs more than one day after modification; actual deletion follows Azure lifecycle processing, not the metadata timestamp. Set `PDF_JOB_TTL_HOURS` to change that timestamp only, not the lifecycle policy. This storage behavior is separate from the standalone browser pilot's session handling.
 
-## Current source and deployed behavior (2.4.1)
+## Previous release validation (2.4.1)
 
 - Checker version: `2.4.1`
 - Ruleset version: `2026.11.1`
@@ -257,7 +274,7 @@ Local validation completed on November 9, 2026:
 - Local HTTP smoke tests returned 401 for 25 MB requests with missing or wrong API keys, 413 for an authorized 25 MB request, 200 for a valid PDF, and 422 with a readable error for a corrupt PDF. The valid response hash matched direct remediation.
 - The available PDFs did not match the hashes in the latest 157-file customer manifest; these results are not a rerun of that exact corpus.
 - Stricter checker rules can reduce pass counts compared with 2.4.0 by exposing prior false passes. This is separate from verifying that remediation itself does not regress a source pass under the same checker.
-- The same 2.4.1 application build is deployed; live Azure proxy checks are documented in the deployment section above.
+- These are historical 2.4.1 results, not a claim that the 2.4.2 corpus matches the customer's exact latest manifest.
 
 ## Deterministic behavior
 
@@ -293,6 +310,8 @@ The runner audits and remediates every file twice and writes:
 - Source hashes and audit, matrix, remediation-output, and reported-hash repeatability checks
 
 The default `reports` directory is ignored by Git.
+
+The CLI exits nonzero for processing errors or any failed repeatability/hash invariant. Each affected record lists `invariant_failures`, and the summary includes `invariant_failure_count`; a zero processing-error count alone is not a passing release gate.
 
 ## Tests
 

@@ -12,6 +12,20 @@ For current capabilities and limitations, see the [project overview](README.md).
 - Separate developer guidance and historical records from the customer-facing introduction.
 - Organize release notes around changes that matter to users.
 
+## Checker version 2.4.2 - November 16, 2026
+
+### Stabilization before LLM integration
+
+- Inspect painted images inside nested PDF Forms and inline content, exclude unused image resources, and respect existing Artifact markings for figure-alt applicability.
+- Reject generic, filename-like, empty, and oversized figure descriptions. This checks basic description quality, not semantic accuracy.
+- Publish output files only after verification succeeds, including extracted-text preservation. Failed replacement uploads or report generation preserve the previous verified download.
+- Fail the corpus command when repeatability or hash invariants fail, not only when processing raises an error.
+- Replace prohibited/manual-only repair classifications with deterministic, LLM, not-yet-implemented, and out-of-scope capabilities. No LLM repair is available yet.
+- Clarify active-session source retention, resolve test-fixture type errors, and document a Python 3.12 release environment with the validated PDF dependency pinned.
+- Advance the audit/remediation schema to 7 and ruleset to 2026.11.2. Older audit JSON schemas are rejected explicitly.
+
+Pixel comparisons, broader structural validation, OCR, and LLM integration are not added by this release.
+
 ## Checker version 2.4.1 - November 9, 2026
 
 ### Safer automatic fixes

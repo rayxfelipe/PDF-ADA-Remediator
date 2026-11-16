@@ -29,6 +29,13 @@ APPLICATION_FILES = (
     "function_app.py",
     "requirements.txt",
 )
+INVARIANT_CHECKS = (
+    "audit_repeatable",
+    "output_sha_equal",
+    "output_sha_matches_file",
+    "source_sha_matches_file",
+    "matrix_repeatable",
+)
 
 
 def _sha256(path: Path) -> str:
@@ -135,6 +142,9 @@ def run_corpus(
                     },
                 })
                 criteria.update(row["statuses"])
+                row["invariant_failures"] = [
+                    key for key in INVARIANT_CHECKS if not row[key]
+                ]
         except Exception as exc:
             row["error"] = f"{type(exc).__name__}: {exc}"
         rows.append(row)
@@ -147,7 +157,7 @@ def run_corpus(
         "file", "source_sha256", "pages", "before_score", "after_score",
         "determination", "actions", "audit_repeatable", "output_sha_equal",
         "output_sha_matches_file", "source_sha_matches_file", "matrix_repeatable",
-        "error",
+        "error", "invariant_failures",
     ] + criteria_order
     with csv_path.open("w", encoding="utf-8-sig", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=columns)
@@ -156,6 +166,7 @@ def run_corpus(
             flattened = {
                 **row,
                 "actions": "|".join(row.get("actions", [])),
+                "invariant_failures": "|".join(row.get("invariant_failures", [])),
                 **row.get("statuses", {}),
             }
             flattened.pop("statuses", None)
@@ -178,15 +189,10 @@ def run_corpus(
         "manifest": str(manifest_path) if manifest_path else None,
         "file_count": len(rows),
         "error_count": len(rows) - len(successful),
+        "invariant_failure_count": sum(bool(row.get("invariant_failures")) for row in rows),
         "checks": {
             key: f"{sum(bool(row.get(key)) for row in successful)}/{len(successful)}"
-            for key in (
-                "audit_repeatable",
-                "output_sha_equal",
-                "output_sha_matches_file",
-                "source_sha_matches_file",
-                "matrix_repeatable",
-            )
+            for key in INVARIANT_CHECKS
         },
         "actions": dict(Counter(action for row in successful for action in row["actions"])),
         "rows": rows,
@@ -217,11 +223,12 @@ def main() -> int:
             "application_sha256",
             "file_count",
             "error_count",
+            "invariant_failure_count",
             "checks",
             "actions",
         )
     }, indent=2))
-    return 1 if result["error_count"] else 0
+    return 1 if result["error_count"] or result["invariant_failure_count"] else 0
 
 
 if __name__ == "__main__":

@@ -18,11 +18,19 @@ from pypdf.generic import (
     TextStringObject,
 )
 
+import corpus_regression
+import pdf_accessibility_remediator as remediator
+import pdf_accessibility_workflow as workflow
 from corpus_regression import run_corpus
+from dataclasses import replace
+import hashlib
+import sys
 from pdf_accessibility_audit import (
     ACROBAT_RULE_IDS,
     WEIGHTS,
     PdfInputError,
+    Finding,
+    _catalog,
     _detect_document_language,
     audit_pdf,
     is_meaningful_title,
@@ -63,7 +71,7 @@ def _image_only_writer() -> PdfWriter:
     })
     content = DecodedStreamObject()
     content.set_data(b"q 72 0 0 72 0 0 cm /Im0 Do Q")
-    page.replace_contents(content)
+    page[NameObject("/Contents")] = writer._add_object(content)
     return writer
 
 
@@ -75,7 +83,9 @@ def _mixed_content_writer() -> PdfWriter:
         NameObject("/Subtype"): NameObject("/Type1"),
         NameObject("/BaseFont"): NameObject("/Helvetica"),
     })
-    page["/Resources"][NameObject("/Font")] = DictionaryObject({
+    resources = page["/Resources"]
+    assert isinstance(resources, DictionaryObject)
+    resources[NameObject("/Font")] = DictionaryObject({
         NameObject("/F1"): writer._add_object(font),
     })
     content = DecodedStreamObject()
@@ -84,7 +94,7 @@ def _mixed_content_writer() -> PdfWriter:
         b"BT /F1 12 Tf 8 56 Td (Accessible text) Tj ET "
         b"q 20 0 0 20 8 8 cm /Im0 Do Q"
     )
-    page.replace_contents(content)
+    page[NameObject("/Contents")] = writer._add_object(content)
     return writer
 
 
@@ -102,7 +112,7 @@ def _text_writer(text: str, language: str | None = None) -> PdfWriter:
     content = DecodedStreamObject()
     escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
     content.set_data(f"BT /F1 12 Tf 36 720 Td ({escaped}) Tj ET".encode("ascii"))
-    page.replace_contents(content)
+    page[NameObject("/Contents")] = writer._add_object(content)
     if language:
         writer._root_object[NameObject("/Lang")] = TextStringObject(language)
     return writer
@@ -220,6 +230,160 @@ class _GeneratedSlowStream(BufferedIOBase):
 
 
 class AccessibilityRemediationTests(unittest.TestCase):
+    def test_painted_image_inventory_handles_forms_inline_artifacts_and_unused_resources(self) -> None:
+        with TemporaryDirectory() as folder:
+            for kind in ("nested", "repeated", "nested_artifact", "inline", "artifact", "unused"):
+                with self.subTest(kind=kind):
+                    writer = _image_only_writer()
+                    page = writer.pages[0]
+                    original_content = page.get_contents()
+                    assert original_content is not None
+                    content = DecodedStreamObject()
+                    if kind in {"nested", "repeated", "nested_artifact"}:
+                        form = DecodedStreamObject()
+                        form.set_data(original_content.get_data())
+                        form.update({
+                            NameObject("/Type"): NameObject("/XObject"),
+                            NameObject("/Subtype"): NameObject("/Form"),
+                            NameObject("/BBox"): ArrayObject([NumberObject(0), NumberObject(0), NumberObject(72), NumberObject(72)]),
+                            NameObject("/Resources"): page["/Resources"],
+                        })
+                        page[NameObject("/Resources")] = DictionaryObject({
+                            NameObject("/XObject"): DictionaryObject({NameObject("/Fm0"): writer._add_object(form)}),
+                        })
+                        content.set_data(
+                            b"/Fm0 Do /Fm0 Do" if kind == "repeated" else
+                            b"/Artifact BMC /Fm0 Do EMC" if kind == "nested_artifact" else
+                            b"/Fm0 Do"
+                        )
+                    elif kind == "inline":
+                        content.set_data(b"q 72 0 0 72 0 0 cm BI /W 1 /H 1 /CS /G /BPC 8 ID \x00 EI Q")
+                    elif kind == "artifact":
+                        content.set_data(b"/Artifact BMC " + original_content.get_data() + b" EMC")
+                    else:
+                        content.set_data(b"")
+                    page[NameObject("/Contents")] = writer._add_object(content)
+                    source = Path(folder) / f"{kind}.pdf"
+                    writer.write(source)
+                    report = audit_pdf(source)
+                    statuses = {item.check_id: item.status for item in report.findings}
+                    self.assertEqual(report.evidence["images"], 0 if kind == "unused" else 2 if kind == "repeated" else 1)
+                    self.assertEqual(report.evidence["artifact_images"], int(kind in {"artifact", "nested_artifact"}))
+                    self.assertEqual(statuses["ACR-ALT-001"], "fail" if kind in {"nested", "repeated", "inline"} else "not_applicable")
+                    self.assertEqual(statuses["ACR-DOC-002"], "not_applicable" if kind == "unused" else "fail")
+
+    def test_figure_alternatives_reject_placeholders_and_preserve_meaningful_text(self) -> None:
+        with TemporaryDirectory() as folder:
+            for alt, expected in (
+                ("image", "fail"), ("photo.jpg", "fail"), ("Figure showing an image", "fail"),
+                ("x" * 1001, "fail"), ("Ramp location beside the north entrance.", "pass"),
+            ):
+                with self.subTest(alt=alt[:40]):
+                    writer = _structured_writer(True)
+                    structure = writer._root_object["/StructTreeRoot"]
+                    assert isinstance(structure, DictionaryObject)
+                    element = structure["/K"]
+                    assert isinstance(element, DictionaryObject)
+                    element[NameObject("/S")] = NameObject("/Figure")
+                    element[NameObject("/Alt")] = TextStringObject(alt)
+                    source = Path(folder) / "figure.pdf"
+                    writer.write(source)
+                    report = audit_pdf(source)
+                    self.assertEqual(next(item.status for item in report.findings if item.check_id == "ACR-ALT-001"), expected)
+
+    def test_rejected_remediation_never_publishes_or_overwrites_output(self) -> None:
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            source, output = root / "source.pdf", root / "output.pdf"
+            _text_writer("This permit application explains how residents can submit documents and request a building inspection.").write(source)
+            for existing in (False, True):
+                with self.subTest(existing=existing):
+                    if existing:
+                        output.write_bytes(b"previous verified output")
+                    with patch.object(remediator, "_verify_remediation", side_effect=ValueError("Rejected candidate")):
+                        with self.assertRaisesRegex(ValueError, "Rejected candidate"):
+                            remediate_pdf(source, output)
+                    if existing:
+                        self.assertEqual(output.read_bytes(), b"previous verified output")
+                    else:
+                        self.assertFalse(output.exists())
+
+    def test_text_changing_repair_is_rejected(self) -> None:
+        apply_plan = remediator._apply_plan
+        def change_text(writer, plan):
+            apply_plan(writer, plan)
+            content = writer.pages[0].get_contents()
+            assert content is not None
+            content.set_data(content.get_data().replace(b"residents", b"engineers"))
+            writer.pages[0].replace_contents(content)
+        with TemporaryDirectory() as folder:
+            source, output = Path(folder) / "source.pdf", Path(folder) / "output.pdf"
+            _text_writer("This permit application explains how residents can submit documents and request a building inspection.").write(source)
+            with patch.object(remediator, "_apply_plan", side_effect=change_text):
+                with self.assertRaisesRegex(ValueError, "changed extracted text"):
+                    remediate_pdf(source, output)
+            self.assertFalse(output.exists())
+
+    def test_failed_browser_operations_preserve_previous_download(self) -> None:
+        with patch.object(workflow, "ThreadingHTTPServer") as server_factory:
+            server_factory.return_value.server_port = 8080
+            serve_workflow(None, "en-US", False)
+        handler_type = server_factory.call_args.args[1]
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            previous = root / "source-session_remediated.pdf"
+            previous.write_bytes(b"previous verified output")
+            source = BytesIO()
+            _mixed_content_writer().write(source)
+            state = {
+                "source_name": "source.pdf", "source_bytes": source.getvalue(),
+                "remediated_path": previous, "owns_remediated_path": True,
+                "remediation_html": b"previous report", "remediation": object(),
+                "token": "token",
+            }
+            original = state.copy()
+            handler = object.__new__(handler_type)
+            handler.session_id = "session"
+            handler._state = lambda: state
+            with self.assertRaises(PdfInputError):
+                handler._audit_upload("text/plain", b"invalid")
+            corrupt = b'--b\r\nContent-Disposition: form-data; name="pdf"; filename="bad.pdf"\r\n\r\n%PDF-1.7\nbad\r\n--b--\r\n'
+            with self.assertRaises(PdfInputError):
+                handler._audit_upload("multipart/form-data; boundary=b", corrupt)
+            with patch.object(workflow, "REMEDIATION_REPORTS_DIR", root), patch.object(workflow, "write_remediation_html", side_effect=OSError("Report failed")):
+                with self.assertRaisesRegex(OSError, "Report failed"):
+                    handler._apply_remediation()
+            self.assertEqual(state, original)
+            self.assertEqual(previous.read_bytes(), b"previous verified output")
+            handler.path = "/remediated.pdf"
+            previous.unlink()
+            with patch.object(handler, "send_response") as response, patch.object(handler, "send_error") as error:
+                handler.do_GET()
+            response.assert_not_called()
+            self.assertEqual(error.call_args.args[0], 500)
+
+    def test_corpus_cli_fails_when_repeatability_fails_without_processing_errors(self) -> None:
+        calls = 0
+        def nonrepeatable(source, output):
+            nonlocal calls
+            calls += 1
+            report = remediate_pdf(source, output)
+            if calls % 2 == 0:
+                output.write_bytes(output.read_bytes() + b"\n% injected second-run difference\n")
+                report = replace(report, output_sha256=hashlib.sha256(output.read_bytes()).hexdigest())
+            return report
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            inputs, outputs = root / "inputs", root / "outputs"
+            inputs.mkdir()
+            _image_only_writer().write(inputs / "sample.pdf")
+            with patch.object(sys, "argv", ["corpus_regression.py", "--input-dir", str(inputs), "--out", str(outputs)]), patch.object(corpus_regression, "remediate_pdf", side_effect=nonrepeatable):
+                self.assertEqual(corpus_regression.main(), 1)
+            saved = json.loads((outputs / "corpus-summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["error_count"], 0)
+            self.assertEqual(saved["invariant_failure_count"], 1)
+            self.assertEqual(saved["rows"][0]["invariant_failures"], ["output_sha_equal"])
+
     def test_audit_is_versioned_hash_bound_and_repeatable(self) -> None:
         with TemporaryDirectory() as folder:
             source = Path(folder) / "source.pdf"
@@ -229,9 +393,9 @@ class AccessibilityRemediationTests(unittest.TestCase):
             first = audit_pdf(source)
             second = audit_pdf(source)
 
-        self.assertEqual(first.schema_version, 6)
-        self.assertEqual(first.checker_version, "2.4.1")
-        self.assertEqual(first.ruleset_version, "2026.11.1")
+        self.assertEqual(first.schema_version, 7)
+        self.assertEqual(first.checker_version, "2.4.2")
+        self.assertEqual(first.ruleset_version, "2026.11.2")
         self.assertEqual(first.file, "source.pdf")
         self.assertEqual(first.source_sha256, second.source_sha256)
         self.assertEqual(first.summary, second.summary)
@@ -281,7 +445,7 @@ class AccessibilityRemediationTests(unittest.TestCase):
             result = remediate_pdf(source, output)
             remediated = PdfReader(output)
 
-        self.assertEqual(remediated.trailer["/Root"]["/Lang"], "en-US")
+        self.assertEqual(_catalog(remediated)["/Lang"], "en-US")
         self.assertNotEqual(result.source_sha256, result.output_sha256)
         self.assertEqual(result.source_file, "source.pdf")
         self.assertEqual(result.remediated_file, "output.pdf")
@@ -345,17 +509,15 @@ class AccessibilityRemediationTests(unittest.TestCase):
 
     def test_mapped_wcag_outcome_is_not_erased_by_review_coverage(self) -> None:
         findings = [
-            SimpleNamespace(check_id="ACR-DOC-003", status="pass"),
-            SimpleNamespace(check_id="ACR-PAGE-001", status="pass"),
-            SimpleNamespace(check_id="ACR-PAGE-002", status="not_applicable"),
-            SimpleNamespace(check_id="ACR-FORM-001", status="not_applicable"),
-            SimpleNamespace(check_id="ACR-TABLE-001", status="pass"),
-            SimpleNamespace(check_id="ACR-TABLE-002", status="pass"),
-            SimpleNamespace(check_id="ACR-TABLE-003", status="pass"),
-            SimpleNamespace(check_id="ACR-TABLE-004", status="out_of_scope"),
-            SimpleNamespace(check_id="ACR-LIST-001", status="not_applicable"),
-            SimpleNamespace(check_id="ACR-LIST-002", status="not_applicable"),
-            SimpleNamespace(check_id="ACR-HEAD-001", status="not_applicable"),
+            Finding(check_id, "", "", status, "low", "", "")
+            for check_id, status in (
+                ("ACR-DOC-003", "pass"), ("ACR-PAGE-001", "pass"),
+                ("ACR-PAGE-002", "not_applicable"), ("ACR-FORM-001", "not_applicable"),
+                ("ACR-TABLE-001", "pass"), ("ACR-TABLE-002", "pass"),
+                ("ACR-TABLE-003", "pass"), ("ACR-TABLE-004", "out_of_scope"),
+                ("ACR-LIST-001", "not_applicable"), ("ACR-LIST-002", "not_applicable"),
+                ("ACR-HEAD-001", "not_applicable"),
+            )
         ]
 
         result = next(
@@ -394,8 +556,12 @@ class AccessibilityRemediationTests(unittest.TestCase):
             result = remediate_pdf(source, output)
             remediated = PdfReader(output)
 
-        self.assertEqual(remediated.metadata.title, "Permit Instructions")
-        self.assertTrue(remediated.trailer["/Root"]["/ViewerPreferences"]["/DisplayDocTitle"])
+        metadata = remediated.metadata
+        assert metadata is not None
+        self.assertEqual(metadata.title, "Permit Instructions")
+        preferences = _catalog(remediated)["/ViewerPreferences"]
+        assert isinstance(preferences, DictionaryObject)
+        self.assertTrue(preferences["/DisplayDocTitle"])
         action = next(item for item in result.actions if item.action_id == "enable-document-title-display")
         self.assertEqual(action.result, "verified")
 
@@ -415,7 +581,7 @@ class AccessibilityRemediationTests(unittest.TestCase):
 
         title = next(item for item in before.findings if item.check_id == "ACR-DOC-006")
         self.assertEqual(title.status, "fail")
-        self.assertNotIn("/ViewerPreferences", remediated.trailer["/Root"])
+        self.assertNotIn("/ViewerPreferences", _catalog(remediated))
         self.assertFalse(any(item.action_id == "enable-document-title-display" for item in result.actions))
 
     def test_title_heuristic_rejects_placeholders_and_filenames(self) -> None:
@@ -802,8 +968,10 @@ class AccessibilityRemediationTests(unittest.TestCase):
             result = remediate_pdf(source, output)
             remediated = PdfReader(output)
 
-        self.assertFalse(remediated.metadata.title)
-        self.assertNotIn("/StructTreeRoot", remediated.trailer["/Root"])
+        metadata = remediated.metadata
+        assert metadata is not None
+        self.assertFalse(metadata.title)
+        self.assertNotIn("/StructTreeRoot", _catalog(remediated))
         statuses = {item.check_id: item.status for item in result.items}
         self.assertEqual(statuses["ACR-DOC-003"], "failed")
         self.assertEqual(statuses["ACR-DOC-006"], "failed")
@@ -864,7 +1032,10 @@ class AccessibilityRemediationTests(unittest.TestCase):
         self.assertIn("Source SHA-256", document)
         self.assertIn("Verified actions", document)
         self.assertIn("Checker-to-remediator coverage", document)
-        self.assertIn("Automatic repair prohibited", document)
+        self.assertIn("Repair not yet implemented", document)
+        self.assertNotIn("Automatic repair prohibited", document)
+        self.assertNotIn("Human action", document)
+        self.assertEqual(result.remediation_summary["automatic_llm"], 0)
         self.assertIn("Evidence needed", document)
         self.assertIn("Pass (partial coverage)", document)
         self.assertEqual(document.count("<table"), document.count("<caption>"))
@@ -937,7 +1108,7 @@ class AccessibilityRemediationTests(unittest.TestCase):
 
         self.assertEqual(output_name, "source_remediated.pdf")
         self.assertTrue(output.startswith(b"%PDF-"))
-        self.assertNotIn("/Lang", PdfReader(BytesIO(output)).trailer["/Root"])
+        self.assertNotIn("/Lang", _catalog(PdfReader(BytesIO(output))))
 
     def test_upload_errors_and_session_cleanup_are_explicit(self) -> None:
         with self.assertRaises(PdfInputError) as raised:
@@ -1032,7 +1203,7 @@ class AccessibilityRemediationTests(unittest.TestCase):
             self.assertTrue(result["python_version"])
             self.assertTrue(result["pypdf_version"])
             self.assertEqual(result["langdetect_version"], "1.0.9")
-            self.assertEqual(result["checker_version"], "2.4.1")
+            self.assertEqual(result["checker_version"], "2.4.2")
             self.assertEqual(saved["rows"][0]["file"], "sample.pdf")
             self.assertTrue((outputs / "sample.pdf.json").is_file())
             self.assertTrue((outputs / "corpus-summary.csv").is_file())

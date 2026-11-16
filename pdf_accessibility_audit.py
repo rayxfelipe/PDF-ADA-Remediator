@@ -65,9 +65,9 @@ class AuditReport:
 
 
 WEIGHTS = {"critical": 10, "high": 7, "medium": 4, "low": 1}
-AUDIT_SCHEMA_VERSION = 6
-CHECKER_VERSION = "2.4.1"
-RULESET_VERSION = "2026.11.1"
+AUDIT_SCHEMA_VERSION = 7
+CHECKER_VERSION = "2.4.2"
+RULESET_VERSION = "2026.11.2"
 ACROBAT_RULE_IDS = (
     "ACR-DOC-001", "ACR-DOC-002", "ACR-DOC-003", "ACR-DOC-004",
     "ACR-DOC-005", "ACR-DOC-006", "ACR-DOC-007", "ACR-DOC-008",
@@ -181,6 +181,21 @@ def is_meaningful_label(value: str) -> bool:
     )
 
 
+def is_meaningful_alt(value: str) -> bool:
+    normalized = " ".join(value.casefold().split())
+    return (
+        4 <= len(normalized) <= 1000
+        and any(character.isalpha() for character in normalized)
+        and normalized not in {
+            "image", "photo", "picture", "figure", "graphic", "chart", "diagram",
+            "alt text", "placeholder", "description", "image description",
+            "figure showing an image",
+        }
+        and re.fullmatch(r"(?:image|img|photo|picture|figure|graphic|scan)[\s_-]*\d*", normalized) is None
+        and re.search(r"\.(?:pdf|docx?|xlsx?|pptx?|png|jpe?g|gif|bmp|svg|tiff?)$", normalized) is None
+    )
+
+
 def _detect_document_language(text: str) -> tuple[str, float] | None:
     sample = " ".join(text.split())[:20000]
     if sum(character.isalpha() for character in sample) < 40:
@@ -283,21 +298,55 @@ def _outline_count(reader: PdfReader) -> int:
         return 0
 
 
-def _page_image_count(page: Any) -> int:
+def _page_image_inventory(page: Any, reader: PdfReader) -> tuple[int, int]:
+    """Count painted images, including Forms and inline images, with Artifact scope."""
+    active_forms: set[int] = set()
+    inventory_cache: dict[tuple[int, int, bool], tuple[int, int]] = {}
+
+    def inspect(contents: Any, resources: Any, artifact: bool = False) -> tuple[int, int]:
+        resources = _resolve(resources)
+        cache_key = (id(contents), id(resources), artifact)
+        if cache_key in inventory_cache:
+            return inventory_cache[cache_key]
+        xobjects = _resolve(resources.get("/XObject")) if isinstance(resources, DictionaryObject) else None
+        contexts = [artifact]
+        total = informative = 0
+        for operands, operator in ContentStream(contents, reader).operations:
+            if operator in {b"BMC", b"BDC"}:
+                contexts.append(contexts[-1] or bool(operands and operands[0] == "/Artifact"))
+            elif operator == b"EMC":
+                if len(contexts) > 1:
+                    contexts.pop()
+            elif operator == b"INLINE IMAGE":
+                total += 1
+                informative += int(not contexts[-1])
+            elif operator == b"Do" and operands and isinstance(xobjects, DictionaryObject):
+                obj = _resolve(xobjects.get(operands[0]))
+                if not isinstance(obj, DictionaryObject):
+                    raise PdfInputError("An image or Form resource could not be resolved.")
+                if obj.get("/Subtype") == "/Image":
+                    total += 1
+                    informative += int(not contexts[-1])
+                elif obj.get("/Subtype") == "/Form":
+                    identity = id(obj)
+                    if identity in active_forms:
+                        raise PdfInputError("The PDF contains a recursive Form resource.")
+                    active_forms.add(identity)
+                    try:
+                        nested_total, nested_informative = inspect(
+                            obj, obj.get("/Resources", resources), contexts[-1],
+                        )
+                    finally:
+                        active_forms.remove(identity)
+                    total += nested_total
+                    informative += nested_informative
+        inventory_cache[cache_key] = total, informative
+        return total, informative
+
     try:
-        resources = _resolve(page.get("/Resources"))
-        if not isinstance(resources, DictionaryObject):
-            return 0
-        xobjects = _resolve(resources.get("/XObject"))
-        if not isinstance(xobjects, DictionaryObject):
-            return 0
-        return sum(
-            1
-            for obj in xobjects.values()
-            if isinstance(_resolve(obj), DictionaryObject) and _resolve(obj).get("/Subtype") == "/Image"
-        )
-    except Exception:
-        return 0
+        return inspect(page.get_contents(), page.get("/Resources"))
+    except (PdfReadError, ValueError, TypeError, KeyError, RecursionError) as exc:
+        raise PdfInputError("The PDF image content could not be inspected reliably.") from exc
 
 
 def _structure_nodes(value: Any) -> list[tuple[DictionaryObject, str]]:
@@ -478,15 +527,22 @@ def audit_pdf(pdf_path: str | Path) -> AuditReport:
     scanned_pages: list[int] = []
     extraction_errors: list[int] = []
     text_chunks: list[str] = []
+    extracted_text_hash = hashlib.sha256()
     image_count = 0
+    informative_image_count = 0
     for page_number, page in enumerate(reader.pages, start=1):
-        page_images = _page_image_count(page)
+        page_images, informative_images = _page_image_inventory(page, reader)
         image_count += page_images
+        informative_image_count += informative_images
         try:
-            extracted = (page.extract_text() or "").strip()
+            raw_text = page.extract_text() or ""
         except Exception:
-            extracted = ""
+            raw_text = ""
             extraction_errors.append(page_number)
+        encoded_text = raw_text.encode("utf-8", errors="surrogatepass")
+        extracted_text_hash.update(len(encoded_text).to_bytes(8, "big"))
+        extracted_text_hash.update(encoded_text)
+        extracted = raw_text.strip()
         if not extracted:
             no_text_pages.append(page_number)
             if page_images > 0:
@@ -496,7 +552,10 @@ def audit_pdf(pdf_path: str | Path) -> AuditReport:
     nodes = _structure_nodes(struct_root) if has_structure else []
     roles = [(_text(element.get("/S")).lstrip("/"), element, parent) for element, parent in nodes]
     figures = [element for role, element, _ in roles if role == "Figure"]
-    figures_without_alt = [element for element in figures if not (_text(element.get("/Alt")) or _text(element.get("/ActualText")))]
+    figures_without_alt = [
+        element for element in figures
+        if not is_meaningful_alt(_text(element.get("/Alt")) or _text(element.get("/ActualText")))
+    ]
     annotations = _annotations(reader)
     links = [item for item in annotations if item.get("/Subtype") == "/Link"]
     media = [item for item in annotations if item.get("/Subtype") in {"/Movie", "/Sound", "/RichMedia", "/Screen"}]
@@ -635,7 +694,7 @@ def audit_pdf(pdf_path: str | Path) -> AuditReport:
     alt_without_content = [element for element in alt_elements if element.get("/K") is None]
     alt_hiding_annotation = [element for element in alt_elements if _contains_object_reference(element.get("/K"))]
     other_alt_missing = [element for role, element, _ in roles if role in {"Formula", "Form"} and not (_text(element.get("/Alt")) or _text(element.get("/ActualText")))]
-    add("ACR-ALT-001", "Alternate Text", "Figures alternate text", "not_applicable" if not figures and not image_count else ("pass" if figures and not figures_without_alt else "fail"), "high", f"Found {len(figures)} tagged figure(s); {len(figures_without_alt)} lack alternate text." if figures else f"Found {image_count} image object(s) without verifiable Figure tags.", "Add concise equivalent text to informative figures and artifact decorative images.", source=SOURCE_REQUIREMENTS["alt"])
+    add("ACR-ALT-001", "Alternate Text", "Figures alternate text", "not_applicable" if not figures and not informative_image_count else ("pass" if figures and not figures_without_alt else "fail"), "high", f"Found {len(figures)} tagged figure(s); {len(figures_without_alt)} lack a meaningful text alternative." if figures else f"Found {informative_image_count} non-Artifact image occurrence(s) without verifiable Figure tags; {image_count - informative_image_count} Artifact occurrence(s).", "Add concise equivalent text to informative figures and artifact decorative images.", source=SOURCE_REQUIREMENTS["alt"])
     add("ACR-ALT-002", "Alternate Text", "Nested alternate text", "not_applicable" if not alt_elements else ("fail" if nested_alt else "pass"), "medium", f"Found {len(nested_alt)} element(s) with nested alternate text." if alt_elements else "No alternate-text elements were detected; nested-alt testing does not apply.", "Keep alternate text on the appropriate outermost semantic element.", source=SOURCE_REQUIREMENTS["alt"])
     add("ACR-ALT-003", "Alternate Text", "Associated with content", "not_applicable" if not alt_elements else ("fail" if alt_without_content else "pass"), "high", f"Found {len(alt_without_content)} alternate-text element(s) without associated content." if alt_elements else "No alternate-text elements were detected; association testing does not apply.", "Associate alternate text with actual marked content.", source=SOURCE_REQUIREMENTS["alt"])
     add("ACR-ALT-004", "Alternate Text", "Hides annotation", "not_applicable" if not alt_elements else ("fail" if alt_hiding_annotation else "pass"), "high", f"Found {len(alt_hiding_annotation)} alternate-text element(s) containing annotation references." if alt_elements else "No alternate-text elements were detected; annotation-hiding testing does not apply.", "Move annotation objects outside alternate-text containers.", source=SOURCE_REQUIREMENTS["alt"])
@@ -665,8 +724,12 @@ def audit_pdf(pdf_path: str | Path) -> AuditReport:
     evidence: dict[str, int | float | str | bool] = {
         "pages": page_count,
         "text_pages": page_count - len(no_text_pages),
+        "extracted_text_sha256": extracted_text_hash.hexdigest(),
+        "text_extraction_errors": len(extraction_errors),
         "image_only_pages": len(scanned_pages),
         "images": image_count,
+        "informative_images": informative_image_count,
+        "artifact_images": image_count - informative_image_count,
         "figures": len(figures),
         "annotations": len(annotations),
         "links": len(links),

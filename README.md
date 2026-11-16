@@ -23,6 +23,8 @@ The hosted pilot uses **checker version 2.4.1**, verified on November 9, 2026. T
 - Repair an existing tagging declaration when the required supporting structure is already present; this does not create missing tags.
 - Show before-and-after findings and a coverage summary for the 50 WCAG 2.1 Level A and AA success criteria.
 - Identify remaining failures and areas that the current automated checks cannot fully assess.
+- Validate basic image-description quality and recognize painted nested/inline images and existing decorative markings.
+- Preserve the previous result if a replacement upload or remediation fails; publish changed PDFs only after verification, including unchanged extracted text.
 
 Not every detected issue can be repaired automatically. If no supported fix is available, the downloaded copy remains unchanged.
 

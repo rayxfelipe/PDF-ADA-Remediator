@@ -37,7 +37,7 @@ UPLOAD_PAGE = f"""<!doctype html>
 <main id="main-content" class="container">
 <section class="upload-card" aria-labelledby="upload-heading">
 <h2 id="upload-heading">Upload a PDF document</h2>
-<p class="hint">Screen a PDF against the supported accessibility requirements, review the findings, and apply safe automatic remediation. Maximum size: {MAX_PDF_BYTES // (1024 * 1024)} MB. The original is processed temporarily and is not retained.</p>
+<p class="hint">Screen a PDF against the supported accessibility requirements, review the findings, and apply safe automatic remediation. Maximum size: {MAX_PDF_BYTES // (1024 * 1024)} MB. Source bytes remain in active-session memory; temporary source files are removed after processing. Reset clears the session and its app-managed output. Inactive-session cleanup runs on later requests, after one hour by default.</p>
 <form id="upload" method="post" action="/upload-pdf" enctype="multipart/form-data">
 <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-describedby="dropzone-hint">
 <input id="pdf" name="pdf" type="file" accept="application/pdf,.pdf" aria-label="Choose a PDF file to audit" required>
@@ -249,7 +249,6 @@ def serve_workflow(remediated_pdf_path: Path | None, default_language: str, open
 
         def _audit_upload(self, content_type: str, body: bytes) -> None:
             state = self._state()
-            _delete_owned_output(state)
             filename, pdf_bytes = _parse_pdf_upload(content_type, body)
             with tempfile.TemporaryDirectory() as directory:
                 work_dir = Path(directory)
@@ -258,10 +257,12 @@ def serve_workflow(remediated_pdf_path: Path | None, default_language: str, open
                 audit_html = work_dir / "audit.html"
                 source.write_bytes(pdf_bytes)
                 report = prepare_audit(source, audit_json, audit_html, "/remediate", state["token"], "/new")
+                document = audit_html.read_bytes()
+                _delete_owned_output(state)
                 state.update(
                     source_name=filename,
                     source_bytes=pdf_bytes,
-                    audit_html=audit_html.read_bytes(),
+                    audit_html=document,
                     remediation=None,
                     remediation_html=None,
                     remediated_path=None,
@@ -278,20 +279,24 @@ def serve_workflow(remediated_pdf_path: Path | None, default_language: str, open
             output = remediated_pdf_path or (
                 REMEDIATION_REPORTS_DIR / f"{Path(source_name).stem}-{self.session_id[:8]}_remediated.pdf"
             ).resolve()
-            with tempfile.TemporaryDirectory() as directory:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".workflow-", dir=output.parent) as directory:
                 work_dir = Path(directory)
                 source = work_dir / source_name
+                candidate = work_dir / "output" / output.name
                 remediation_html = work_dir / "remediation.html"
                 source.write_bytes(source_bytes)
                 report = apply_remediation(
                     source,
-                    output,
+                    candidate,
                     remediation_html,
                     default_language,
                     "/remediated.pdf",
                     "/new",
                 )
-                state["remediation_html"] = remediation_html.read_bytes()
+                document = remediation_html.read_bytes()
+                candidate.replace(output)
+            state["remediation_html"] = document
             state["remediation"] = report
             state["remediated_path"] = output
             state["owns_remediated_path"] = remediated_pdf_path is None
@@ -323,10 +328,10 @@ def serve_workflow(remediated_pdf_path: Path | None, default_language: str, open
                     self._send_bytes(state["remediation_html"], "text/html; charset=utf-8")
                 elif route == "/remediated.pdf" and state["remediation"] is not None:
                     output = state["remediated_path"]
+                    data = output.read_bytes()
                     self.send_response(200)
                     self.send_header("Content-Type", "application/pdf")
                     self.send_header("Content-Disposition", _attachment_header(output.name))
-                    data = output.read_bytes()
                     self.send_header("Content-Length", str(len(data)))
                     self.send_header("Cache-Control", "no-store")
                     self.end_headers()
@@ -400,6 +405,9 @@ def serve_workflow(remediated_pdf_path: Path | None, default_language: str, open
             except ValueError as exc:
                 self.send_error(400, str(exc))
                 return
+            except OSError as exc:
+                self.send_error(500, f"Upload processing failed: {exc}")
+                return
             if not secrets.compare_digest(submitted, state["token"]):
                 self.send_error(403, "Invalid remediation request")
                 return
@@ -422,7 +430,7 @@ def serve_workflow(remediated_pdf_path: Path | None, default_language: str, open
     browser_host = "127.0.0.1" if host == "0.0.0.0" else host
     url = f"http://{browser_host}:{server.server_port}/"
     print(f"PDF upload: {url}")
-    print("The uploaded PDF is not retained. Only a remediated PDF is saved.")
+    print("Source bytes remain in active-session memory. Temporary source files are removed after processing.")
     print("Keep this terminal running while using the report. Press Ctrl+C to stop.")
     if open_browser:
         webbrowser.open(url)
