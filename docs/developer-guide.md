@@ -209,7 +209,37 @@ The key is checked before body processing. Requests with a missing or wrong key 
 
 The API key protects `/api/remediate`, not the browser upload workflow. It is not a substitute for deployment-level access controls. API source and output files use a temporary directory that is removed when request processing finishes.
 
-## Verified Azure deployment (2.4.1)
+## Verified Azure deployment (2.4.2)
+
+The current pilot was deployed and verified on November 16, 2026:
+
+<https://app-ada-remediator-poc-33f3poc.azurewebsites.net>
+
+- Application source commit: `256e75a481b115f285f87c753789c7ff181d6823`
+- Image: `crpdfadastaging33f3.azurecr.io/pdf-ada-remediator:remed242-20261116-5285ad5`
+- Digest: `sha256:8d5118408413d70f565da28025bbc4dd1dad3319cdba85b0824c85c6cae1d363`
+- Application fingerprint: `5285ad59b560206163b1b99f2cf793b4d75e9a623dc6a00b03a407efcf7e29da`
+- Checker version: `2.4.2`
+- Ruleset version: `2026.11.2`
+- Audit/remediation schema: `7`
+
+Documentation-only commits after the application source commit do not change the running image.
+
+Release validation:
+
+- All 42 local tests passed on Python 3.12.10 with pypdf 6.21.4. Python syntax checks passed, and Pylance reported no errors in the changed production or test modules.
+- ACR production build `cc11` succeeded. Exact-image validation `cc12` passed 40 production-compatible tests on Python 3.12.16 with pypdf 6.21.4 as non-root UID 999. The two Git-dependent corpus tests passed locally. Dependency checks and packaged-source hashes passed.
+- The matched local corpus contained 173 unique inputs. Both 2.4.1 and 2.4.2 processed the same 172 readable PDFs and rejected the same pre-existing corrupt sample. Both CLI runs exited 1 for that known input error; the 2.4.2 run had zero invariant failures. Audit results, output bytes, source/output hashes, and criterion matrices were repeatable for all 172 successful inputs.
+- Both releases applied 57 language repairs. No previously passing criterion regressed in the matched remediated-output comparison. Corrected image detection changed two criterion 1.1.1 results from not applicable to fail and three criterion 1.4.5 results from not applicable to out of scope. The source commit message contains all 50 per-criterion aggregates.
+- This local corpus is not the customer's exact latest 157-file manifest. These counts describe automated checks, including partial coverage, not full WCAG conformance.
+- Live health, upload, audit, approval, remediation report, download, and reset passed using a synthetic PDF. The report identified checker `2.4.2` and ruleset `2026.11.2`, with capability classifications and extracted-text-preservation verification.
+- The live downloaded PDF's SHA-256 matched direct local remediation of the same input. Invalid and corrupt replacement uploads returned 400 and 422 while preserving that download; reset removed it and subsequent download returned 404.
+- An oversized browser upload returned 413. Missing and wrong API keys with 25 MB bodies both returned 401 through the live Azure proxy.
+- Authorized live API checks were not run because the existing API key is protected by private Key Vault access. No secrets, access rules, or networking were changed.
+
+Only the existing App Service image configuration was updated and the app restarted. Managed-identity ACR pull access was retained; registry admin access remains disabled. The previous `remed241-6587756` image remains available for rollback. No infrastructure was provisioned, and no customer documents or generated corpus reports were committed.
+
+## Previous Azure deployment (2.4.1)
 
 The application source identified below was deployed and verified on November 9, 2026. Documentation-only commits after that source commit do not change the running image.
 
@@ -217,7 +247,7 @@ The staging/pilot App Service is available at:
 
 <https://app-ada-remediator-poc-33f3poc.azurewebsites.net>
 
-The deployed standalone browser workflow runs `pdf_accessibility_workflow.py` from the immutable container image:
+The 2.4.1 standalone browser workflow ran `pdf_accessibility_workflow.py` from the immutable container image:
 
 - Image: `crpdfadastaging33f3.azurecr.io/pdf-ada-remediator:remed241-6587756`
 - Digest: `sha256:31e15e4998fa3f988718211cd7e9d51119269f68bc514419f055f5826036b322`

@@ -26,6 +26,8 @@ For current capabilities and limitations, see the [project overview](README.md).
 
 Pixel comparisons, broader structural validation, OCR, and LLM integration are not added by this release.
 
+Deployed to the pilot on November 16, 2026. Live upload, remediation, verified download, failed-replacement preservation, session reset, and oversized-request handling passed.
+
 ## Checker version 2.4.1 - November 9, 2026
 
 ### Safer automatic fixes

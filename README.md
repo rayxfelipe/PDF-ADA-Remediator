@@ -8,7 +8,7 @@ The application helps you understand what improved and which issues remain. It i
 
 **[Open the test app](https://app-ada-remediator-poc-33f3poc.azurewebsites.net)**
 
-The hosted pilot uses **checker version 2.4.1**, verified on November 9, 2026. This is the application's version number, not a WCAG success criterion.
+The hosted pilot uses **checker version 2.4.2**, verified on November 16, 2026. This is the application's version number, not a WCAG success criterion.
 
 1. **Upload a PDF** using the file picker or drag and drop. The default limit is 20 MB.
 2. **Review the accessibility report** to see detected issues and coverage limitations.
