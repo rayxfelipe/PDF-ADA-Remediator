@@ -298,12 +298,15 @@ Verified November 16, 2026 Pacific time (November 17 UTC):
 
 <https://app-ada-remediator-poc-33f3poc.azurewebsites.net>
 
+- Application source commit: `7b2773fcc6a08726757c970dbc59241df4e3bef2`
 - Image: `crpdfadastaging33f3.azurecr.io/pdf-ada-remediator:llm250-20261116-22709a2`
 - Deployed by exact digest: `sha256:b0e778d4006d78808a7988fc20ab27857360d288c91c297d311d51e51acc0a3f`
 - Application fingerprint: `22709a201102d1ff8fb5549c723faaa89e5ec21a18504ab37a5764dcbb3a1a23`
 - Checker `2.5.0`, ruleset `2026.11.3`, audit/remediation schema `8`
 - Production ACR build `cc15`; exact-image validation build `cc17`
 - Container Python `3.12.16`, pypdf `6.21.4`, OpenAI `2.54.0`, Pillow `12.3.0`, non-root UID `999`
+
+The corpus metadata records the pre-commit HEAD and dirty worktree state; the application fingerprint identifies the exact validated source snapshot. Documentation-only commits after the source commit do not change the running image.
 
 Validation evidence:
 
