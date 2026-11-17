@@ -3,10 +3,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import html
+import json
 import sys
 import tempfile
 import webbrowser
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ from pdf_accessibility_audit import (
     REMEDIATION_REPORTS_DIR,
     _pdf_boolean,
     audit_pdf,
+    is_meaningful_alt,
     is_meaningful_label,
     is_meaningful_title,
 )
@@ -33,6 +35,10 @@ from pdf_accessibility_policy import (
     wcag_status_label,
 )
 from pdf_accessibility_ui import APP_STYLES, app_footer, app_header
+from pdf_accessibility_figures import (
+    FigureImage, figure_context, figure_image_png, figure_image_targets,
+)
+from pdf_accessibility_llm import AltTextService
 
 
 @dataclass(frozen=True)
@@ -92,6 +98,9 @@ class RemediationReport:
     wcag_summary: dict[str, int]
     wcag_results: list[WcagComparison]
     checkpoints: list[dict[str, str]]
+    ai_requested: bool = False
+    ai_items: list[dict[str, Any]] = field(default_factory=list)
+    ai_run_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -101,6 +110,13 @@ class _PlannedAction:
     target: str
     before: str | None
     after: str
+
+
+@dataclass(frozen=True)
+class _FigureAltChange:
+    image: FigureImage
+    alt_text: str
+    image_sha256: str
 
 
 EVIDENCE_DEPENDENT_RULES = {
@@ -266,6 +282,12 @@ def _structure_language_candidates(
 
 
 def _base_remediation_policy(check_id: str) -> tuple[str, str, str]:
+    if check_id == "ACR-ALT-001":
+        return (
+            "automatic_llm",
+            "Opt-in vision-generated alt text is implemented for safely associated existing Figure tags; it requires an enabled AI service.",
+            "Explicit AI consent, private cache/provenance access, and complete one-to-one page-level raster Figure bindings are required. Missing tag trees are not created.",
+        )
     if check_id in EVIDENCE_DEPENDENT_RULES:
         return (
             "automatic_deterministic",
@@ -495,10 +517,12 @@ def _verify_remediation(
     before: AuditReport,
     after: AuditReport,
     plan: list[_PlannedAction],
+    *,
+    has_ai_changes: bool = False,
 ) -> None:
     if after.page_count != before.page_count:
         raise ValueError("Verification failed because remediation changed the page count.")
-    if plan:
+    if plan or has_ai_changes:
         if before.evidence["text_extraction_errors"] or after.evidence["text_extraction_errors"]:
             raise ValueError("Text-preservation verification could not be completed.")
         if before.evidence["extracted_text_sha256"] != after.evidence["extracted_text_sha256"]:
@@ -526,12 +550,80 @@ def _verify_remediation(
         )
 
 
+def _plan_figure_alts(
+    reader: PdfReader,
+    before: AuditReport,
+    service: AltTextService,
+    default_language: str,
+) -> tuple[list[_FigureAltChange], list[dict[str, Any]]]:
+    bindings, unresolved = figure_image_targets(reader, include_described=True)
+    if len(bindings) != before.evidence["informative_images"]:
+        unresolved.append({
+            "target": "Document",
+            "status": "unresolved",
+            "reason": "AI repair requires complete one-to-one bindings for non-Artifact raster images. Untagged, grouped, nested, inline, or ambiguous images prevent AI edits in this pilot.",
+        })
+        return [], unresolved
+    pending = [image for image in bindings if not is_meaningful_alt(image.before)]
+    if len(pending) > service.max_images_per_document:
+        raise ValueError(f"AI remediation supports at most {service.max_images_per_document} eligible images per document. No AI calls were made; use deterministic-only remediation or a smaller PDF.")
+    if pending and before.evidence["text_extraction_errors"]:
+        raise ValueError("AI remediation requires reliable text extraction for context and preservation checks.")
+    changes: list[_FigureAltChange] = []
+    items = list(unresolved)
+    page_text: dict[int, str] = {}
+    for image in pending:
+        try:
+            png = figure_image_png(reader, image)
+        except ValueError as exc:
+            items.append({"target": image.target, "status": "unresolved", "reason": str(exc)})
+            continue
+        if image.page_index not in page_text:
+            page_text[image.page_index] = reader.pages[image.page_index].extract_text() or ""
+        context, language = figure_context(reader, image, default_language, page_text[image.page_index])
+        result = service.describe(png, context, language)
+        item: dict[str, Any] = {
+            "target": image.target,
+            "status": "abstained",
+            "reason": result.reason,
+            "alt_text": result.alt_text,
+            "provenance": result.provenance,
+        }
+        if result.alt_text is not None:
+            if not is_meaningful_alt(result.alt_text):
+                raise ValueError("The generated Figure alternative failed local description validation.")
+            image_hash = hashlib.sha256(png).hexdigest()
+            changes.append(_FigureAltChange(image, result.alt_text, image_hash))
+            item.update(status="verified_candidate", image_sha256=image_hash)
+        items.append(item)
+    return changes, items
+
+
+def _verify_figure_alts(reader: PdfReader, changes: list[_FigureAltChange]) -> None:
+    if not changes:
+        return
+    bindings, _ = figure_image_targets(reader, include_described=True)
+    by_index = {image.figure_index: image for image in bindings}
+    for change in changes:
+        updated = by_index.get(change.image.figure_index)
+        if (
+            updated is None
+            or (updated.page_index, updated.mcid, updated.resource_name)
+            != (change.image.page_index, change.image.mcid, change.image.resource_name)
+            or updated.before != change.alt_text
+            or hashlib.sha256(figure_image_png(reader, updated)).hexdigest() != change.image_sha256
+        ):
+            raise ValueError("Verification failed because a Figure alternative, association, or image changed unexpectedly.")
+
+
 def remediate_pdf(
     source_pdf: str | Path,
     output_path: str | Path,
     default_language: str = "en-US",
+    *,
+    alt_text_service: AltTextService | None = None,
 ) -> RemediationReport:
-    """Audit, remediate, and verify a PDF using only deterministic local evidence."""
+    """Audit, apply bounded deterministic/opt-in AI repairs, and verify the copy."""
     source = Path(source_pdf).expanduser().resolve()
     destination = Path(output_path).expanduser().resolve()
     if not source.is_file():
@@ -557,20 +649,32 @@ def remediate_pdf(
             raise ValueError("The PDF is encrypted and cannot be remediated without a password.") from exc
 
     plan = _build_remediation_plan(reader, before, source, default_language.strip())
+    ai_changes: list[_FigureAltChange] = []
+    ai_items: list[dict[str, Any]] = []
+    ai_run_id = None
+    if alt_text_service is not None:
+        ai_changes, ai_items = _plan_figure_alts(reader, before, alt_text_service, default_language.strip())
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".remediator-", dir=destination.parent) as folder:
         candidate = Path(folder) / destination.name
-        if plan:
+        if plan or ai_changes:
             writer = PdfWriter()
             writer.clone_document_from_reader(reader)
             _apply_plan(writer, plan)
+            figures = [
+                node for node in _structure_elements(writer._root_object)
+                if node.get("/S") == "/Figure"
+            ]
+            for change in ai_changes:
+                figures[change.image.figure_index][NameObject("/Alt")] = TextStringObject(change.alt_text)
             with candidate.open("wb") as stream:
                 writer.write(stream)
         else:
             candidate.write_bytes(source_bytes)
         after = audit_pdf(candidate)
-        _verify_remediation(before, after, plan)
+        _verify_remediation(before, after, plan, has_ai_changes=bool(ai_changes))
         follow_up_reader = PdfReader(str(candidate), strict=False)
+        _verify_figure_alts(follow_up_reader, ai_changes)
         follow_up_plan = _build_remediation_plan(
             follow_up_reader, after, candidate, default_language.strip(),
         )
@@ -579,7 +683,14 @@ def remediate_pdf(
                 "Verification failed because a second remediation pass would make additional changes: "
                 + ", ".join(item.action_id for item in follow_up_plan)
             )
+        if alt_text_service is not None and ai_items:
+            ai_run_id = alt_text_service.record_run(
+                source_sha256, hashlib.sha256(candidate.read_bytes()).hexdigest(), ai_items,
+            )
         candidate.replace(destination)
+        for item in ai_items:
+            if item["status"] == "verified_candidate":
+                item["status"] = "applied"
 
     after_by_id = {item.check_id: item for item in after.findings}
     actions = [
@@ -593,6 +704,13 @@ def remediate_pdf(
         )
         for item in plan
     ]
+    actions.extend(
+        RemediationAction(
+            "generate-figure-alt-text", "ACR-ALT-001", change.image.target,
+            change.image.before or None, change.alt_text, "verified",
+        )
+        for change in ai_changes
+    )
     capabilities = _remediation_capabilities(before, plan)
     remediation_summary = {
         status: sum(item.classification == status for item in capabilities)
@@ -614,13 +732,18 @@ def remediate_pdf(
         {"stage": "Automatic remediation", "status": "Complete", "details": f"{len(actions)} safe action(s) applied and verified"},
         {"stage": "Post-remediation audit", "status": "Complete", "details": f"SHA-256 {output_sha256}; {after.summary.get('fail', 0)} deterministic failures remain"},
         {"stage": "No-regression verification", "status": "Passed", "details": "Page count was preserved and no existing deterministic pass regressed"},
-        {"stage": "Idempotence verification", "status": "Passed", "details": "A second remediation plan contains no additional changes"},
+        {"stage": "Idempotence verification", "status": "Passed", "details": "A second deterministic plan contains no additional changes; applied Figure alternatives are already present and are not regenerated"},
         {"stage": "Text-preservation verification", "status": "Passed", "details": "Extracted text was unchanged, or source bytes were preserved without edits; rendered pixels were not compared"},
         {"stage": "Additional-review coverage", "status": "Disclosed" if wcag_summary.get("additional_review", 0) else "None", "details": f"{wcag_summary.get('additional_review', 0)} criteria require review beyond their automated result"},
         {"stage": "WCAG 2.1 AA determination", "status": "Incomplete" if determination.startswith("Incomplete") else "Ready for review", "details": determination},
     ]
+    checkpoints.insert(3, {
+        "stage": "AI alt-text remediation",
+        "status": "Complete" if alt_text_service is not None else "Not requested",
+        "details": f"{len(ai_changes)} Figure alternative(s) verified; {len(ai_items) - len(ai_changes)} unresolved or abstained. Semantic correctness is not proven by deterministic checks. Provenance run: {ai_run_id or 'none'}.",
+    })
     return RemediationReport(
-        schema_version=7,
+        schema_version=8,
         source_file=source.name,
         source_sha256=source_sha256,
         remediated_file=destination.name,
@@ -644,6 +767,9 @@ def remediate_pdf(
         wcag_summary=wcag_summary,
         wcag_results=wcag_results,
         checkpoints=checkpoints,
+        ai_requested=alt_text_service is not None,
+        ai_items=ai_items,
+        ai_run_id=ai_run_id,
     )
 
 
@@ -652,6 +778,8 @@ def write_remediation_html(
     output_path: str | Path,
     download_url: str | None = None,
     home_url: str | None = None,
+    *,
+    json_url: str | None = None,
 ) -> Path:
     path = Path(output_path).expanduser().resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -697,12 +825,20 @@ def write_remediation_html(
         if home_url
         else ""
     )
+    ai_rows = "".join(
+        f"<tr><th scope=\"row\">{e(str(item['target']))}</th><td>{e(str(item['status']))}</td>"
+        f"<td>{e(str(item.get('alt_text') or ''))}</td><td>{e(str(item['reason']))}"
+        f"<details><summary>Generation provenance</summary><pre>{e(json.dumps(item.get('provenance', {}), indent=2))}</pre></details></td></tr>"
+        for item in report.ai_items
+    ) or '<tr><td colspan="4">No AI changes were requested or no eligible missing alternatives were found.</td></tr>'
+    json_download = f'<a class="button secondary" href="{e(json_url, quote=True)}" download>Download report JSON</a>' if json_url else ""
+    run_label = "Verified remediation run complete" if report.ai_requested else "Deterministic remediation run complete"
     document = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>PDF Remediation Results</title><style>{APP_STYLES}</style></head>
 <body>{app_header("PDF Accessibility Checker and Remediator", "Deterministic PDF audits and safe accessibility remediation")}
 <main id="main-content" class="container"><article class="audit-dashboard">
-<header class="report-hero"><p class="report-eyebrow">Deterministic remediation run complete</p><h2>Remediation dashboard</h2><p class="file"><strong>Source:</strong> {e(report.source_file)}</p><p class="file"><strong>Output:</strong> {e(report.remediated_file)}</p>{top_home}</header>
+<header class="report-hero"><p class="report-eyebrow">{e(run_label)}</p><h2>Remediation dashboard</h2><p class="file"><strong>Source:</strong> {e(report.source_file)}</p><p class="file"><strong>Output:</strong> {e(report.remediated_file)}</p>{top_home}</header>
 <nav class="report-nav" aria-label="Remediation report sections"><a href="#overview">Overview</a><a href="#checkpoints">Checkpoints</a><a href="#wcag">WCAG results</a><a href="#capabilities">Remediation coverage</a><a href="#actions">Verified actions</a><a href="#verification">Verification</a><a href="#outcomes">Detailed outcomes</a></nav>
 <div class="report-content">
 <section id="overview" class="report-section" aria-labelledby="overview-heading"><h3 id="overview-heading">Overview</h3>
@@ -724,7 +860,7 @@ def write_remediation_html(
 <div class="report-card"><table class="policy-table"><caption>WCAG 2.1 Level AA results before and after remediation</caption><thead><tr><th scope="col">Criterion</th><th scope="col">Requirement</th><th scope="col">Before</th><th scope="col">After</th><th scope="col">Coverage</th><th scope="col">Completion</th><th scope="col">Rationale / techniques</th><th scope="col">Application checks</th></tr></thead><tbody>{wcag_rows}</tbody></table></div>
 </section>
 <section id="capabilities" class="report-section" aria-labelledby="capabilities-heading"><h3 id="capabilities-heading">Checker-to-remediator coverage</h3>
-<p>This inventory describes repair capabilities, not the number of applicable failures or applied actions. Deterministic repairs run only when their evidence requirements are met. LLM repairs are not implemented in this release.</p>
+<p>This inventory describes repair capabilities, not the number of applicable failures or applied actions. Deterministic repairs require source evidence. Vision alt-text repairs require an enabled AI service, explicit opt-in, and complete safe raster Figure bindings; missing tags, grouped/vector figures, reading order, and OCR are not repaired.</p>
 <div class="report-kpis">
 <div class="report-card report-kpi pass"><strong>{report.remediation_summary.get('automatic_deterministic', 0)}</strong><span>Deterministic capabilities</span></div>
 <div class="report-card report-kpi"><strong>{report.remediation_summary.get('automatic_llm', 0)}</strong><span>LLM capabilities available</span></div>
@@ -734,23 +870,27 @@ def write_remediation_html(
 <div class="report-card"><table class="policy-table"><caption>Checker-to-remediator coverage</caption><thead><tr><th scope="col">Check</th><th scope="col">Requirement</th><th scope="col">Classification</th><th scope="col">Why</th><th scope="col">Evidence needed</th></tr></thead><tbody>{capability_rows}</tbody></table></div>
 </section>
 <section id="actions" class="report-section" aria-labelledby="actions-heading"><h3 id="actions-heading">Verified actions</h3><div class="report-card action"><ul>{action_rows}</ul></div></section>
+<section id="ai" class="report-section" aria-labelledby="ai-heading"><h3 id="ai-heading">AI alt-text outcomes and provenance</h3>
+<p>AI requested: {e(str(report.ai_requested))}. Provenance run: {e(report.ai_run_id or 'none')}. Descriptions are applied automatically only after validation; semantic equivalence still requires qualified review.</p>
+<div class="report-card"><table class="policy-table"><caption>AI Figure repair outcomes</caption><thead><tr><th scope="col">Target</th><th scope="col">Outcome</th><th scope="col">Description</th><th scope="col">Reason / provenance</th></tr></thead><tbody>{ai_rows}</tbody></table></div></section>
 <section id="verification" class="report-section" aria-labelledby="verification-heading"><h3 id="verification-heading">Verification identity</h3>
 <div class="report-card"><dl class="metadata"><div><dt>Checker and ruleset</dt><dd>{e(report.checker_version)} / {e(report.ruleset_version)}</dd></div><div><dt>Source SHA-256</dt><dd><code>{e(report.source_sha256)}</code></dd></div><div><dt>Output SHA-256</dt><dd><code>{e(report.output_sha256)}</code></dd></div></dl></div></section>
 <section class="report-section" aria-labelledby="limitations-heading"><h3 id="limitations-heading">Scope and limitations</h3><div class="report-card notice"><p>{e(DISCLAIMER)}</p></div></section>
 <section id="outcomes" class="report-section" aria-labelledby="outcomes-heading"><h3 id="outcomes-heading">Remediation outcomes</h3><div class="report-grid">{rows}</div></section>
-<div class="report-actions">{download}{home}<button type="button" onclick="window.print()">Print or save as PDF</button></div>
+<div class="report-actions">{download}{json_download}{home}<button type="button" onclick="window.print()">Print or save as PDF</button></div>
 </div></article></main>{app_footer()}</body></html>"""
     path.write_text(document, encoding="utf-8")
     return path
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Deterministically audit, remediate, and verify a PDF.")
+    parser = argparse.ArgumentParser(description="Audit, remediate, and verify a PDF; AI alt text is explicitly opt-in.")
     parser.add_argument("pdf", help="Source PDF path")
     parser.add_argument("--output", "-o", help="Remediated PDF path; defaults under reports/remediated")
     parser.add_argument("--report", help="Remediation HTML report path; defaults under reports/remediated")
     parser.add_argument("--language", default="en-US", help="Default language used when the PDF declares none")
     parser.add_argument("--no-open", action="store_true", help="Do not open the remediation HTML report")
+    parser.add_argument("--allow-ai", action="store_true", help="Allow configured Azure vision inference and seven-day derived-content storage for eligible Figure alt text")
     return parser
 
 
@@ -760,7 +900,10 @@ def main() -> int:
     output = Path(args.output).expanduser().resolve() if args.output else (REMEDIATION_REPORTS_DIR / f"{source.stem}_remediated.pdf").resolve()
     report_output = Path(args.report).expanduser().resolve() if args.report else (REMEDIATION_REPORTS_DIR / f"{source.stem}-remediation.html").resolve()
     try:
-        result = remediate_pdf(source, output, args.language)
+        service = AltTextService.from_environment() if args.allow_ai else None
+        if args.allow_ai and service is None:
+            raise ValueError("AI alt-text remediation is not enabled on this host.")
+        result = remediate_pdf(source, output, args.language, alt_text_service=service)
         report_path = write_remediation_html(result, report_output)
     except (FileNotFoundError, ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

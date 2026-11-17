@@ -26,6 +26,8 @@ APPLICATION_FILES = (
     "pdf_accessibility_remediator.py",
     "pdf_accessibility_ui.py",
     "pdf_accessibility_workflow.py",
+    "pdf_accessibility_llm.py",
+    "pdf_accessibility_figures.py",
     "function_app.py",
     "requirements.txt",
 )

@@ -2,9 +2,9 @@
 
 This guide covers setup, interfaces, implementation boundaries, and release-validation evidence. For an introduction and the browser walkthrough, start with the [project overview](../README.md). See the [changelog](../CHANGELOG.md) for customer-facing release notes.
 
-This repository contains a standalone Python application that deterministically checks PDF files, applies a limited set of safe remediations, and verifies the resulting PDF with the same ruleset.
+This repository contains a standalone Python application that deterministically checks PDF files, applies a limited set of safe remediations, and verifies the resulting PDF with the same ruleset. Version 2.5.0 adds optional vision-generated Figure alternatives; the application, not the model, performs and verifies every PDF edit.
 
-The application does not require an LLM, Microsoft Foundry, an external accessibility service, or an external audit report. Its findings and remediation decisions are derived directly from the uploaded PDF through `pypdf`.
+Deterministic auditing and remediation do not require an LLM, Microsoft Foundry, an external accessibility service, or an external audit report. AI requires an explicitly enabled backend and per-request consent; an audit never invokes the model.
 
 ## Architecture
 
@@ -13,7 +13,7 @@ PDF intake
   -> deterministic PDF inspection
   -> structured findings
   -> local remediation plan
-  -> deterministic remediation
+  -> deterministic remediation + optional validated AI Figure descriptions
   -> deterministic reinspection
   -> verified before/after report
 ```
@@ -51,6 +51,7 @@ Every remediation report includes:
 - Four result states: pass, fail, not applicable, and out of scope
 - Separate automated-result and coverage fields so an additional-review limitation cannot erase a deterministic pass or failure
 - An automated determination that remains incomplete while deterministic failures remain and separately identifies out-of-scope coverage
+- AI consent state, applied/unresolved/abstained Figure outcomes, per-item model/cache provenance, and a private verified-candidate manifest identifier when AI is requested
 
 The numerical result is labeled an **automated accessibility score**. It measures the deterministic checks implemented by this application and must not be interpreted as a WCAG compliance percentage.
 
@@ -81,7 +82,7 @@ The remediator currently applies only these deterministic changes:
 
 Every remediation run rejects an output if the page count changes, extracted text changes, an existing deterministic pass regresses, an applied action does not verify as passing, or a second remediation plan would make additional changes. When no safe action is available, the source bytes are copied unchanged. Candidates are verified in a temporary directory on the destination filesystem and atomically replace the destination only on success. Browser report generation also completes before replacing the previous output. A failed replacement upload leaves the previous session and download intact.
 
-These are not pixel-preservation checks. Render comparisons remain planned alongside the future vision-rendering component. Capability counts describe implemented or planned repair areas, not applicable failures or applied actions; `automatic_llm` is zero in this release.
+These are not whole-page pixel-preservation checks. AI changes additionally verify the exact Figure association, alternative, and normalized raster hash. Independent render comparisons remain future work. Capability counts describe implemented or planned repair areas, not applicable failures or applied actions; `automatic_llm` is one for `ACR-ALT-001`, not a claim that every image can be repaired.
 
 The remediator does not:
 
@@ -90,7 +91,7 @@ The remediator does not:
 - Accept placeholders such as `Scanned Document`, numbered scan names, or filename-like titles as meaningful.
 - Generate semantic tags.
 - Generate OCR text.
-- Invent alternate text.
+- Generate descriptions without opt-in or without a safe existing Figure/image association.
 - Infer tables, lists, or headings from visual formatting.
 - Alter visual contrast.
 - Claim ADA, WCAG, PDF/UA, or Section 508 conformance.
@@ -99,7 +100,7 @@ Human and assistive-technology review remains necessary for semantic quality, re
 
 ### Current validation behavior
 
-The source checker is 2.4.2 (ruleset 2026.11.2, schema 7). The deployment evidence below identifies the verified hosted build. Partial-coverage criterion passes are explicitly labeled **Pass (partial coverage)** in both reports. Bookmarks can satisfy multi-page bypass-navigation prerequisites, any image-only page fails the image-only check even in a mixed document, and placeholder/filename titles and field labels are rejected more strictly.
+The source checker is 2.5.0 (ruleset 2026.11.3, schema 8). The deployment evidence below identifies the verified hosted build. Partial-coverage criterion passes are explicitly labeled **Pass (partial coverage)** in both reports. Bookmarks can satisfy multi-page bypass-navigation prerequisites, any image-only page fails the image-only check even in a mixed document, and placeholder/filename titles and field labels are rejected more strictly.
 
 Image inventory counts painted occurrences, including nested Form XObjects and inline images, rather than unused resource entries. `images`, `informative_images`, and `artifact_images` distinguish total painted occurrences from non-Artifact and explicitly decorative content. Existing Artifact markings exclude those images from the Figure-alt requirement, not from scanned-page detection. Figure alternatives must contain 4-1000 characters, include letters, and not be generic placeholders or filenames. These syntactic validators do not establish description accuracy. Malformed image-content inspection is reported as an input error, not silently counted as zero.
 
@@ -109,7 +110,7 @@ Title validation rejects technical filename identifiers even after a PDF is rena
 
 Language detection normalizes regional detector codes and rejects script-inconsistent CJK results. Inconclusive Chinese detection does not invent a language: a missing `/Lang` remains a failure.
 
-LLM-generated alt text, semantic tagging, generated titles, OCR, broader machine checks, and stronger independent PDF validation are not implemented. The application performs no model calls. A strict-parser pass is only partial structural-validation coverage; reading-order semantics are not verified. See the [planned capabilities](../README.md#whats-next) for the next development direction.
+Semantic tagging, generated titles, OCR, broader machine checks, and stronger independent PDF validation remain unimplemented. A strict-parser pass is only partial structural-validation coverage; reading-order semantics and generated-description accuracy are not verified. See the [AI pilot boundaries](#optional-ai-alt-text-pilot-250) before enabling model use.
 
 ## Requirements
 
@@ -133,7 +134,7 @@ py -3.12 -m venv .venv-release
 .\.venv-release\Scripts\python.exe -m pip check
 ```
 
-Workspace settings default to that environment for Python and the alternative Functions tasks. If VS Code has cached another selection, select the release interpreter explicitly. The ignored environment is local only. `pypdf==6.21.4`, `langdetect==1.0.9`, and `six==1.17.0` pin the PDF/detection baseline; other dependencies retain their existing bounded ranges, so this is not a full dependency lock. Record the actual runtime/dependency versions and deploy an immutable tested image.
+Workspace settings default to that environment for Python and the alternative Functions tasks. If VS Code has cached another selection, select the release interpreter explicitly. The ignored environment is local only. `pypdf==6.21.4`, `langdetect==1.0.9`, and `six==1.17.0` pin the PDF/detection baseline; `openai==2.54.0` and `Pillow==12.3.0` pin the AI client and image normalization. Other dependencies retain their existing bounded ranges, so this is not a full dependency lock. Record the actual runtime/dependency versions and deploy an immutable tested image.
 
 ## Run the browser workflow
 
@@ -148,7 +149,7 @@ The workflow:
 3. Runs the deterministic checker.
 4. Displays the audit report.
 5. Waits for explicit approval.
-6. Builds a remediation plan from the same local audit.
+6. Builds a remediation plan from the same local audit; requests AI only if the optional consent checkbox is selected.
 7. Writes a remediated copy without overwriting the source.
 8. Rechecks the output and displays verified results.
 
@@ -209,9 +210,117 @@ The key is checked before body processing. Requests with a missing or wrong key 
 
 The API key protects `/api/remediate`, not the browser upload workflow. It is not a substitute for deployment-level access controls. API source and output files use a temporary directory that is removed when request processing finishes.
 
-## Verified Azure deployment (2.4.2)
+For AI on an enabled deployment, send `X-Remediator-Allow-AI: true`. Omit it or send `false` for deterministic-only processing. Invalid values return HTTP 400; requesting AI without a configured backend returns HTTP 503. The API remains PDF-only; browser sessions can additionally download their action/provenance report at `/remediation.json`.
 
-The current pilot was deployed and verified on November 16, 2026:
+## Optional AI alt-text pilot (2.5.0)
+
+### Supported edits and verification
+
+The model describes pixels; it cannot edit PDFs or execute tools. Only existing Figures with an unambiguous page-level MCID and exact ParentTree ownership are eligible. Each Figure must paint exactly one complete, upright, non-Artifact raster XObject inside both MediaBox and CropBox, with approximately preserved aspect ratio. Cropping, reflection, skew/rotation, rotated pages, external graphics state, optional-content layers, stencil masks, missing/ambiguous associations, inline images, Form-scoped images, vector/grouped figures, and missing tag trees remain explicitly unresolved. These cases need a future renderer, not descriptions of potentially different raw pixels. Meaningful existing descriptions are preserved.
+
+The number of safely bound raster Figures must equal the audit's total informative image occurrences before any AI edit is allowed. This conservative document-wide gate prevents the existing partial-coverage checker from gaining a misleading new pass while unassociated images remain.
+
+Inputs are normalized RGB PNGs of at most 1024 pixels per side, without copied image metadata; decoding rejects images above 20 megapixels. At most 4,000 characters of title/page-text context and the validated document/Figure language accompany each image. Document and image instructions are treated as untrusted content, not system instructions. This is a safeguard, not a guarantee against all prompt injection.
+
+Strict structured responses undergo local description validation. Abstentions are reported without inserting placeholder alternatives. For accepted content, application code writes `/Alt`, re-audits, verifies unchanged page count and extracted text, checks each Figure's exact association/description/image hash, and persists provenance before atomically publishing the candidate. A model, cache, storage, or verification failure preserves the previous output. A persisted **verified-candidate** manifest proves candidate verification, not that every later publication/download succeeded.
+
+Generated descriptions are applied automatically after opt-in; there is no mandatory review queue. Deterministic validation cannot establish semantic accuracy or complete accessibility. Qualified review remains necessary for conformance evaluation.
+
+### Enabling and requesting AI
+
+The standalone browser workflow, its PDF API, and the CLI support this feature. The alternative Azure Functions workflow remains deterministic-only.
+
+The pilot App Service uses its existing managed identity with these nonsecret settings:
+
+```text
+ADA_LLM_ENABLED=true
+ADA_LLM_ENDPOINT=https://aif-ada-poc-33f3poc.openai.azure.com/
+ADA_LLM_DEPLOYMENT=alt-text-v1
+ADA_LLM_MODEL_VERSION=2025-04-14
+ADA_LLM_STORAGE_URL=https://stadaai33f3poc.blob.core.windows.net/
+```
+
+The storage setting is the service URL, not a container URL. The provider uses the private `llm-data` container. Omit `ADA_LLM_ENABLED` or set it to `false` to disable the backend. Invalid/incomplete enabled configuration fails explicitly rather than silently falling back. No model/API/storage keys are needed.
+
+Users must separately select the initially unchecked consent box on the audit page, supply the API header above, or request CLI processing:
+
+```powershell
+python pdf_accessibility_remediator.py "document.pdf" --allow-ai --no-open
+```
+
+Without per-request consent, remediation stays deterministic even on an AI-enabled server. Local unit tests use test doubles and require no Azure access. Real private-endpoint testing must run inside the integrated VNet or an approved connected environment; do not enable public access for local testing.
+
+### Limits, data handling, and observability
+
+- At most eight Figures needing generated descriptions per document. A request exceeding that limit is rejected before any model calls, preserving the previous result; use deterministic-only remediation or a smaller PDF.
+- Two simultaneous AI remediations per application process, shared by browser and API. Excess requests return HTTP 429 before image decoding. This is not a distributed concurrency limit.
+- A Blob ETag-controlled budget reserves at most 100 uncached model attempts per UTC day across instances sharing this container. Failed attempts are not refunded; cache hits remain available after exhaustion.
+- Model calls time out after 15 seconds with no automatic retries. Storage connection/read timeouts and retry counts are bounded. Quota exhaustion, provider failure, and storage failure are explicit errors, not fabricated successful fixes.
+- Private response caching lasts seven days. The key includes normalized image/context hashes, language, endpoint/deployment/model pin, prompt version, and schema version. Prompt/schema contract changes must also bump their version constants to invalidate reuse. Conditional writes return the canonical winner on races.
+- Cache/provenance do not persist input images, page text/context, or source PDFs. They do persist generated text, hashes, language, model/prompt/schema identifiers, request/response identifiers, usage, and per-action outcomes.
+- Private cache, provenance, and daily-budget blobs have seven-day lifecycle rules. Cache expiry is checked on reads; physical lifecycle deletion is asynchronous. Session reset deletes the browser output, not those blobs.
+- Azure model processing/content filtering has its own [service data-handling terms](https://learn.microsoft.com/azure/ai-foundry/responsible-ai/openai/data-privacy); the app's seven-day Blob policy is not a promise of zero provider retention.
+- The provider emits safe `alt_text_describe_completed` console events: outcome, duration, cache hit, deployment/model/prompt version, and numeric usage. No images, prompts, descriptions, source names, hashes, credentials, or raw provider errors are logged by this feature.
+- Existing `send-to-log-analytics` diagnostics export `AppServiceConsoleLogs` into `log-ada-poc-33f3poc`. Usage describes the canonical returned response, including cache hits; do not sum it as new billed consumption. Use Azure model metrics for total token/cost monitoring, including failed/racing attempts.
+
+### Azure resources and lifecycle
+
+[infra/llm.bicep](../infra/llm.bicep) adds a private Foundry AI Services account/project/model deployment, private LRS Blob storage, two private endpoints, private DNS links, narrowly scoped app-identity roles, and storage lifecycle rules. It reuses the existing App Service, registry, VNet/subnets, identity, Key Vault, and monitoring. There is no Agent Service, AI Search, Cosmos DB, extra OCR service, or training pipeline.
+
+The model is `gpt-4.1-mini`, snapshot `2025-04-14`, deployment `alt-text-v1`, regional **Standard in East US 2**, not a global deployment. Capacity is 100 (100,000 TPM / 100 RPM) within existing subscription quota, to accommodate bounded multi-image requests; this is pay-per-token rate quota, not reserved PTU billing. Burst throttling is still possible. Automatic upgrades are disabled and `Microsoft.DefaultV2` content filtering is enabled. The cache/provenance account `stadaai33f3poc` is in West US 2. Both services disable public networking and key authentication; the app has OpenAI User at AI-account scope and Blob Data Contributor at container scope.
+
+The catalog labels this model **Legacy**, with inference retirement listed as **April 14, 2027**. Plan and evaluate a replacement before retirement; update the deployment and application model pin together, and rerun synthetic/live checks. Do not silently substitute a different model. Private endpoints/DNS, storage transactions, model tokens, and log ingestion add costs; daily attempt limits are workload controls, not a complete Azure spending cap.
+
+To reproduce the infrastructure, review provider-level what-if before applying the group-scoped template. Existing VNet/subnet and identity parameters refer to the current pilot; they do not create replacement hosting:
+
+```powershell
+az deployment group create `
+  --subscription 499bc654-f84c-46c2-952c-b30be508f78c `
+  --resource-group rg-ada-remediation-poc-33f3poc `
+  --name llm-pilot `
+  --template-file .\infra\llm.bicep `
+  --mode Incremental `
+  --parameters `
+    aiLocation=eastus2 networkLocation=westus2 `
+    aiAccountName=aif-ada-poc-33f3poc projectName=ada-remediation `
+    deploymentName=alt-text-v1 modelName=gpt-4.1-mini `
+    modelVersion=2025-04-14 modelCapacity=100 `
+    storageAccountName=stadaai33f3poc vnetName=vnet-ada-poc-33f3poc `
+    privateEndpointSubnetName=snet-private-endpoints `
+    appPrincipalId=99440b29-7a17-43f6-aaa6-e4a36ef98eb4
+```
+
+For rollback, disable AI with `ADA_LLM_ENABLED=false` and restore the previously verified 2.4.2 image below. This does not delete private AI resources, their fixed networking costs, or retained derived content. Do not delete shared networking or existing hosting resources as part of application rollback.
+
+## Verified Azure deployment (2.5.0)
+
+Verified November 16, 2026 Pacific time (November 17 UTC):
+
+<https://app-ada-remediator-poc-33f3poc.azurewebsites.net>
+
+- Image: `crpdfadastaging33f3.azurecr.io/pdf-ada-remediator:llm250-20261116-22709a2`
+- Deployed by exact digest: `sha256:b0e778d4006d78808a7988fc20ab27857360d288c91c297d311d51e51acc0a3f`
+- Application fingerprint: `22709a201102d1ff8fb5549c723faaa89e5ec21a18504ab37a5764dcbb3a1a23`
+- Checker `2.5.0`, ruleset `2026.11.3`, audit/remediation schema `8`
+- Production ACR build `cc15`; exact-image validation build `cc17`
+- Container Python `3.12.16`, pypdf `6.21.4`, OpenAI `2.54.0`, Pillow `12.3.0`, non-root UID `999`
+
+Validation evidence:
+
+- All **71 local tests** passed on Python 3.12.10, including provider/cache/budget/privacy failures, Figure eligibility and preservation, browser/API consent, and concurrency errors. Pyright reported zero errors/warnings; syntax and dependency checks passed. Pylance MCP was unavailable, so no successful Pylance result is claimed.
+- All **69 production-compatible tests** passed against the exact image above. Only the two Git-dependent corpus tests were excluded. Packaged application/requirements hashes matched the workspace; the validation child image did not overwrite application modules and was not deployed.
+- All **173 available local corpus inputs** were rechecked without AI. **172 succeeded**, with zero repeatability/hash/matrix invariant failures and zero score, action, or criterion-outcome differences from 2.4.2 across **8,600 criterion outcomes**. The same corrupt `pdf_files/sample_remediated.pdf` failed in both releases; the corpus command therefore exits 1. This available-input set is not the customer's exact 157-file manifest. Final ignored evidence is in `reports/llm-250-final-deterministic`.
+- Actual private-endpoint inference correctly described synthetic colored shapes, the chart's 2025/2026 values (30/50), and an image accompanied by an untrusted instruction. All three returned the verified model pin and produced byte-identical PDFs on a cached repeat.
+- A separate eight-Figure synthetic document generated/applied eight descriptions, preserved text, passed the Figure-alt check, and produced identical bytes on an eight-cache-hit repeat. Nine eligible missing descriptions returned HTTP 400 before inference and preserved the preceding download.
+- Real opt-out processing on an eligible document was byte-identical to the source. Missing tag trees and cropped images remained explicitly unresolved and unchanged. Browser accessibility inspection confirmed the consent checkbox is visible and initially unchecked.
+- After worker warm-up, health/upload/remediation/download, failed-replacement preservation, reset-to-404, oversized browser uploads (413), and oversized missing/wrong API-key requests (401) passed. Download bytes matched local deterministic output.
+- Existing Log Analytics received **22 safe completion events: 11 generations and 11 cache hits**, pinned to `2025-04-14`, from final live verification. All actual model inputs were synthetic; customer corpus files were never automatically forwarded to the model.
+
+The positive authenticated API/AI transport is covered locally with a test double. Live inference used browser consent; the existing private API key was not retrieved. Auditing remains deterministic, and these checks do not certify description accuracy or accessibility conformance.
+
+## Previous verified Azure deployment (2.4.2; rollback)
+
+The preceding deterministic-only pilot was deployed and verified on November 16, 2026:
 
 <https://app-ada-remediator-poc-33f3poc.azurewebsites.net>
 

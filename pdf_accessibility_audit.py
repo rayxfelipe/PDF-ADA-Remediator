@@ -65,9 +65,9 @@ class AuditReport:
 
 
 WEIGHTS = {"critical": 10, "high": 7, "medium": 4, "low": 1}
-AUDIT_SCHEMA_VERSION = 7
-CHECKER_VERSION = "2.4.2"
-RULESET_VERSION = "2026.11.2"
+AUDIT_SCHEMA_VERSION = 8
+CHECKER_VERSION = "2.5.0"
+RULESET_VERSION = "2026.11.3"
 ACROBAT_RULE_IDS = (
     "ACR-DOC-001", "ACR-DOC-002", "ACR-DOC-003", "ACR-DOC-004",
     "ACR-DOC-005", "ACR-DOC-006", "ACR-DOC-007", "ACR-DOC-008",
@@ -831,6 +831,8 @@ def write_html(
     remediation_url: str | None = None,
     csrf_token: str = "",
     home_url: str | None = None,
+    *,
+    ai_available: bool = False,
 ) -> Path:
     path = Path(output_path).expanduser().resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -858,12 +860,22 @@ def write_html(
 
     remediation_panel = ""
     if remediation_url:
+        ai_consent = (
+            '<p><label><input type="checkbox" name="allow_ai" value="true"> '
+            'Allow Azure AI to receive eligible images, document title, limited page text and language to generate Figure alt text.</label></p>'
+            '<p>Optional: at most 8 eligible images per document and 100 uncached calls per UTC day across this pilot. '
+            'Generated descriptions and provenance are stored privately for seven days; deletion is asynchronous. '
+            'Session reset does not delete this AI cache. Missing tag trees, grouped/vector/inline/Form figures and OCR are not repaired. '
+            'Only documents approved for this processing may be used. Leave unchecked for deterministic-only repairs.</p>'
+            if ai_available else '<p>AI alt-text remediation is not enabled on this host. This run uses deterministic repairs only.</p>'
+        )
         remediation_panel = f"""
 <section id="remediation" class="report-section report-card action" aria-labelledby="remediate-heading">
     <h3 id="remediate-heading">Apply automatic remediation?</h3>
     <p>A new PDF will be created; the source file will not be changed. Safe language, title-display, structure tab-order, and existing form-label propagation fixes will be applied when supported by the source document. OCR, alternate-text meaning, semantic tagging, reading order, tables, and visual contrast require additional remediation or human review.</p>
     <form method="post" action="{html.escape(remediation_url, quote=True)}" onsubmit="return confirm('Create a remediated copy now? The original will not be overwritten.');">
         <input type="hidden" name="token" value="{html.escape(csrf_token, quote=True)}">
+        {ai_consent}
         <button type="submit">Yes, apply remediation</button>
     </form>
 </section>"""

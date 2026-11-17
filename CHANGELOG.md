@@ -4,7 +4,21 @@ Customer-visible improvements to the PDF Accessibility Checker and Remediator. V
 
 For current capabilities and limitations, see the [project overview](README.md). Implementation details and validation evidence are in the [developer guide](docs/developer-guide.md); earlier engineering notes remain in the [technical archive](docs/archive/technical-change-history.md).
 
-## Unreleased
+## Checker version 2.5.0 - November 16, 2026
+
+### Optional AI image descriptions
+
+- Generate and automatically apply missing Figure alternatives after explicit opt-in, using a pinned regional Microsoft Foundry vision model. Audits and non-opted-in remediation remain deterministic.
+- Restrict edits to safely associated existing raster Figures; preserve meaningful alternatives and report unsupported figures, missing tag trees, and model abstentions truthfully.
+- Validate structured model responses and verify Figure associations, image hashes, page counts, and extracted text before publishing a changed PDF.
+- Reuse private versioned responses and record action-level provenance, exposed through the browser's JSON report. Model/storage failures preserve the previous verified download.
+- Add private managed-identity AI/storage infrastructure, seven-day derived-content lifecycle rules, an eight-image document limit, shared daily attempt budgeting, and bounded AI concurrency.
+- Add browser consent, API `X-Remediator-Allow-AI`, CLI `--allow-ai`, and content-free operational telemetry.
+- Advance the audit/remediation schema to 8 and ruleset to 2026.11.3.
+
+This is a constrained alt-text pilot, not automatic tagging, OCR, title generation, or a semantic-correctness/conformance guarantee. The alternative Functions workflow remains deterministic-only.
+
+Deployed and verified on November 16, 2026. Real AI/cache checks used synthetic inputs only; all available customer/local corpus regression checks remained deterministic-only.
 
 ### Documentation
 

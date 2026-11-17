@@ -22,6 +22,8 @@ COPY pdf_accessibility_policy.py ./
 COPY pdf_accessibility_remediator.py ./
 COPY pdf_accessibility_ui.py ./
 COPY pdf_accessibility_workflow.py ./
+COPY pdf_accessibility_llm.py ./
+COPY pdf_accessibility_figures.py ./
 RUN chown -R app:app /app
 
 USER app

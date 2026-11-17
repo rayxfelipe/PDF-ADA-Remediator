@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import asdict
 from io import BufferedIOBase
+import json
+import logging
 import os
 import secrets
 import sys
@@ -13,17 +18,19 @@ from email.parser import BytesParser
 from email.policy import default as email_policy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import RLock
+from threading import BoundedSemaphore, RLock
 from typing import Any
 from urllib.parse import parse_qs, quote, urlparse
 
 from pdf_accessibility_audit import PdfInputError, REMEDIATION_REPORTS_DIR, AuditReport, audit_pdf, write_html, write_json
 from pdf_accessibility_remediator import RemediationReport, remediate_pdf, write_remediation_html
 from pdf_accessibility_ui import APP_STYLES, app_footer, app_header
+from pdf_accessibility_llm import AltTextService, LlmServiceError
 
 MAX_PDF_BYTES = int(os.getenv("PDF_MAX_UPLOAD_BYTES", str(20 * 1024 * 1024)))
 MULTIPART_OVERHEAD_BYTES = 64 * 1024
 REQUEST_READ_CHUNK_BYTES = 64 * 1024
+_AI_REQUEST_SLOTS = BoundedSemaphore(2)
 
 UPLOAD_PAGE = f"""<!doctype html>
 <html lang="en">
@@ -38,6 +45,7 @@ UPLOAD_PAGE = f"""<!doctype html>
 <section class="upload-card" aria-labelledby="upload-heading">
 <h2 id="upload-heading">Upload a PDF document</h2>
 <p class="hint">Screen a PDF against the supported accessibility requirements, review the findings, and apply safe automatic remediation. Maximum size: {MAX_PDF_BYTES // (1024 * 1024)} MB. Source bytes remain in active-session memory; temporary source files are removed after processing. Reset clears the session and its app-managed output. Inactive-session cleanup runs on later requests, after one hour by default.</p>
+<p class="hint">Auditing makes no AI calls. When enabled, AI alt-text remediation is a separate opt-in that sends eligible images and limited document context to Azure. Generated descriptions and provenance are stored privately for seven days, with asynchronous deletion; session reset does not delete that cache. Use only documents approved for this processing.</p>
 <form id="upload" method="post" action="/upload-pdf" enctype="multipart/form-data">
 <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-describedby="dropzone-hint">
 <input id="pdf" name="pdf" type="file" accept="application/pdf,.pdf" aria-label="Choose a PDF file to audit" required>
@@ -119,11 +127,13 @@ def prepare_audit(
     remediation_url: str = "/remediate",
     csrf_token: str = "",
     home_url: str | None = None,
+    *,
+    ai_available: bool = False,
 ) -> AuditReport:
     """Create the audit reports without modifying the source PDF."""
     audit_report = audit_pdf(pdf_path)
     write_json(audit_report, audit_json_path)
-    write_html(audit_report, audit_html_path, remediation_url, csrf_token, home_url)
+    write_html(audit_report, audit_html_path, remediation_url, csrf_token, home_url, ai_available=ai_available)
     return audit_report
 
 
@@ -134,10 +144,14 @@ def apply_remediation(
     default_language: str = "en-US",
     download_url: str | None = None,
     home_url: str | None = None,
+    *,
+    alt_text_service: AltTextService | None = None,
+    json_url: str | None = None,
 ) -> RemediationReport:
     """Run remediation only after an explicit caller action."""
-    report = remediate_pdf(source_pdf, remediated_pdf_path, default_language)
-    write_remediation_html(report, remediation_html_path, download_url, home_url)
+    with _ai_request_slot(alt_text_service):
+        report = remediate_pdf(source_pdf, remediated_pdf_path, default_language, alt_text_service=alt_text_service)
+        write_remediation_html(report, remediation_html_path, download_url, home_url, json_url=json_url)
     return report
 
 
@@ -145,15 +159,40 @@ def remediate_api_payload(
     pdf_name: str,
     pdf_bytes: bytes,
     default_language: str = "en-US",
+    *,
+    allow_ai: bool = False,
 ) -> tuple[str, bytes]:
+    service = AltTextService.from_environment() if allow_ai else None
+    if allow_ai and service is None:
+        raise ValueError("AI alt-text remediation is not enabled on this host.")
     with tempfile.TemporaryDirectory() as directory:
         work_dir = Path(directory)
         source = work_dir / pdf_name
         output_name = f"{Path(pdf_name).stem}_remediated.pdf"
         output = work_dir / output_name
         source.write_bytes(pdf_bytes)
-        remediate_pdf(source, output, default_language)
+        with _ai_request_slot(service):
+            remediate_pdf(source, output, default_language, alt_text_service=service)
         return output_name, output.read_bytes()
+
+
+@contextmanager
+def _ai_request_slot(service: AltTextService | None) -> Iterator[None]:
+    if service is not None and not _AI_REQUEST_SLOTS.acquire(blocking=False):
+        raise LlmServiceError("The pilot is already processing two AI requests. Retry later or use deterministic-only remediation.", 429)
+    try:
+        yield
+    finally:
+        if service is not None:
+            _AI_REQUEST_SLOTS.release()
+
+
+def _parse_ai_consent(value: str | None) -> bool:
+    if value in {None, "", "false"}:
+        return False
+    if value == "true":
+        return True
+    raise ValueError("AI consent must be explicitly true or false.")
 
 
 def _valid_api_key(configured_key: str, supplied_key: str) -> bool:
@@ -178,7 +217,7 @@ def _cleanup_expired_sessions(
     expired = [
         session_id
         for session_id, state in session_states.items()
-        if now - float(state.get("last_access", 0)) >= ttl_seconds
+        if not state.get("busy") and now - float(state.get("last_access", 0)) >= ttl_seconds
     ]
     for session_id in expired:
         _delete_owned_output(session_states[session_id])
@@ -194,6 +233,11 @@ def serve_workflow(remediated_pdf_path: Path | None, default_language: str, open
     session_ttl_seconds = max(60, int(os.getenv("WORKFLOW_SESSION_TTL_SECONDS", "3600")))
     session_states: dict[str, dict[str, Any]] = {}
     sessions_lock = RLock()
+    llm_logger = logging.getLogger("pdf_accessibility_llm")
+    llm_logger.setLevel(logging.INFO)
+    if not llm_logger.hasHandlers():
+        llm_logger.addHandler(logging.StreamHandler(sys.stdout))
+    alt_text_service = AltTextService.from_environment()
 
     def new_state() -> dict[str, Any]:
         return {
@@ -206,6 +250,8 @@ def serve_workflow(remediated_pdf_path: Path | None, default_language: str, open
             "remediated_path": None,
             "owns_remediated_path": False,
             "last_access": time.monotonic(),
+            "operation_lock": RLock(),
+            "busy": False,
         }
 
     class WorkflowHandler(BaseHTTPRequestHandler):
@@ -256,10 +302,15 @@ def serve_workflow(remediated_pdf_path: Path | None, default_language: str, open
                 audit_json = work_dir / "audit.json"
                 audit_html = work_dir / "audit.html"
                 source.write_bytes(pdf_bytes)
-                report = prepare_audit(source, audit_json, audit_html, "/remediate", state["token"], "/new")
+                token = secrets.token_urlsafe(32)
+                report = prepare_audit(
+                    source, audit_json, audit_html, "/remediate", token, "/new",
+                    ai_available=alt_text_service is not None,
+                )
                 document = audit_html.read_bytes()
                 _delete_owned_output(state)
                 state.update(
+                    token=token,
                     source_name=filename,
                     source_bytes=pdf_bytes,
                     audit_html=document,
@@ -268,14 +319,16 @@ def serve_workflow(remediated_pdf_path: Path | None, default_language: str, open
                     remediated_path=None,
                     owns_remediated_path=False,
                 )
-            print(f"Audit score for {filename}: {report.score}/100")
+            print(f"Audit complete: score {report.score}/100")
 
-        def _apply_remediation(self) -> None:
+        def _apply_remediation(self, allow_ai: bool = False) -> None:
             state = self._state()
             source_name = state["source_name"]
             source_bytes = state["source_bytes"]
             if not source_name or not source_bytes:
                 raise ValueError("Upload a PDF before requesting remediation.")
+            if allow_ai and alt_text_service is None:
+                raise ValueError("AI alt-text remediation is not enabled on this host.")
             output = remediated_pdf_path or (
                 REMEDIATION_REPORTS_DIR / f"{Path(source_name).stem}-{self.session_id[:8]}_remediated.pdf"
             ).resolve()
@@ -293,6 +346,8 @@ def serve_workflow(remediated_pdf_path: Path | None, default_language: str, open
                     default_language,
                     "/remediated.pdf",
                     "/new",
+                    alt_text_service=alt_text_service if allow_ai else None,
+                    json_url="/remediation.json",
                 )
                 document = remediation_html.read_bytes()
                 candidate.replace(output)
@@ -311,21 +366,25 @@ def serve_workflow(remediated_pdf_path: Path | None, default_language: str, open
                 if route in {"/", "/report.html"}:
                     self._send_bytes(state["audit_html"] or UPLOAD_PAGE.encode("utf-8"), "text/html; charset=utf-8")
                 elif route == "/new":
-                    _delete_owned_output(state)
-                    state.update(
-                        source_name=None,
-                        source_bytes=None,
-                        audit_html=None,
-                        remediation=None,
-                        remediation_html=None,
-                        remediated_path=None,
-                        owns_remediated_path=False,
-                    )
+                    with state["operation_lock"]:
+                        _delete_owned_output(state)
+                        state.update(
+                            token=secrets.token_urlsafe(32),
+                            source_name=None,
+                            source_bytes=None,
+                            audit_html=None,
+                            remediation=None,
+                            remediation_html=None,
+                            remediated_path=None,
+                            owns_remediated_path=False,
+                        )
                     self.send_response(303)
                     self.send_header("Location", "/")
                     self.end_headers()
                 elif route == "/remediation-report" and state["remediation"] is not None:
                     self._send_bytes(state["remediation_html"], "text/html; charset=utf-8")
+                elif route == "/remediation.json" and state["remediation"] is not None:
+                    self._send_bytes(json.dumps(asdict(state["remediation"])).encode("utf-8"), "application/json; charset=utf-8")
                 elif route == "/remediated.pdf" and state["remediation"] is not None:
                     output = state["remediated_path"]
                     data = output.read_bytes()
@@ -371,9 +430,16 @@ def serve_workflow(remediated_pdf_path: Path | None, default_language: str, open
             if route == "/api/remediate":
                 try:
                     pdf_name, pdf_bytes = _parse_pdf_upload(self.headers.get("Content-Type", ""), body)
-                    output_name, output_bytes = remediate_api_payload(pdf_name, pdf_bytes, default_language)
+                    allow_ai = _parse_ai_consent(self.headers.get("X-Remediator-Allow-AI"))
+                    output_name, output_bytes = remediate_api_payload(pdf_name, pdf_bytes, default_language, allow_ai=allow_ai)
                 except PdfInputError as exc:
                     self.send_error(exc.status_code, str(exc))
+                    return
+                except LlmServiceError as exc:
+                    self.send_error(exc.status_code, str(exc))
+                    return
+                except ValueError as exc:
+                    self.send_error(400, str(exc))
                     return
                 except Exception as exc:
                     self.send_error(500, f"Remediation failed: {exc}")
@@ -390,7 +456,13 @@ def serve_workflow(remediated_pdf_path: Path | None, default_language: str, open
             try:
                 state = self._state()
                 if route == "/upload-pdf":
-                    self._audit_upload(self.headers.get("Content-Type", ""), body)
+                    with state["operation_lock"]:
+                        state["busy"] = True
+                        try:
+                            self._audit_upload(self.headers.get("Content-Type", ""), body)
+                        finally:
+                            state["busy"] = False
+                            state["last_access"] = time.monotonic()
                     self.send_response(303)
                     self.send_header("Location", "/report.html")
                     self.end_headers()
@@ -399,6 +471,7 @@ def serve_workflow(remediated_pdf_path: Path | None, default_language: str, open
                     raise ValueError("Upload a PDF before requesting remediation.")
                 form = parse_qs(body.decode("utf-8", errors="replace"))
                 submitted = form.get("token", [""])[0]
+                allow_ai = _parse_ai_consent(form.get("allow_ai", [None])[0])
             except PdfInputError as exc:
                 self.send_error(exc.status_code, str(exc))
                 return
@@ -412,7 +485,19 @@ def serve_workflow(remediated_pdf_path: Path | None, default_language: str, open
                 self.send_error(403, "Invalid remediation request")
                 return
             try:
-                self._apply_remediation()
+                with state["operation_lock"]:
+                    if not secrets.compare_digest(submitted, state["token"]):
+                        self.send_error(403, "Invalid remediation request")
+                        return
+                    state["busy"] = True
+                    try:
+                        self._apply_remediation(allow_ai)
+                    finally:
+                        state["busy"] = False
+                        state["last_access"] = time.monotonic()
+            except LlmServiceError as exc:
+                self.send_error(exc.status_code, str(exc))
+                return
             except ValueError as exc:
                 self.send_error(400, str(exc))
                 return
