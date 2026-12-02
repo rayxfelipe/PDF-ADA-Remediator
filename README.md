@@ -8,7 +8,7 @@ The application helps you understand what improved and which issues remain. It i
 
 **[Open the test app](https://app-ada-remediator-poc-33f3poc.azurewebsites.net)**
 
-The hosted pilot uses **checker version 2.5.0**, verified on November 16, 2026. This is the application's version number, not a WCAG success criterion.
+The pilot release is **checker version 2.5.1**, addressing the November customer feedback. This is the application's version number, not a WCAG success criterion.
 
 1. **Upload a PDF** using the file picker or drag and drop. The default limit is 20 MB.
 2. **Review the accessibility report** to see detected issues and coverage limitations.
@@ -31,14 +31,22 @@ Not every detected issue can be repaired automatically. If no supported fix is a
 
 ## Testing the AI pilot
 
-Use only documents approved for upload and Azure AI processing. For a positive AI test, choose a PDF with existing Figure tags, clearly associated upright raster images, and one to eight missing descriptions. Every informative image in the document must have a supported, unambiguous Figure association; one unsupported image can prevent AI edits throughout the document.
+Use only documents approved for upload and Azure AI processing. For a positive AI test, choose a PDF with existing Figure tags and clearly associated upright raster images. Each safe Figure is processed independently; an unsupported image no longer blocks progress on other safe Figures, but unresolved images keep the overall alt-text check failed.
 
 1. **Establish a baseline.** Upload the original PDF, leave the AI consent box unchecked, and select **Yes, apply remediation**. Download the result before clearing the session. This uses deterministic repairs only.
 2. **Test AI on the same original.** Select **Home / New upload**, upload the original again, and select the **Allow Azure AI** checkbox before applying remediation. Descriptions are applied automatically after validation; there is no separate approval queue.
-3. **Review the actual descriptions.** In **AI alt-text outcomes and provenance**, compare each applied description with its image and document context. Check chart values, labels, and important relationships, not just the accessibility score. Meaningful existing alternatives should remain unchanged.
+3. **Review the actual descriptions.** In **AI alt-text outcomes and provenance**, compare each applied description with its source thumbnail and document context. Outcomes say **Generated and applied; accuracy not verified**, not that the wording has been proven correct. Meaningful existing alternatives should remain unchanged.
 4. **Save the evidence.** Download the remediated PDF and the [JSON report](https://app-ada-remediator-poc-33f3poc.azurewebsites.net/remediation.json) in the same active browser session, before selecting **Home / New upload**. Review the PDF's appearance and reading experience in your accessibility tools as well.
 
 An untagged scan or an unsupported Figure is a useful negative test: it should remain unresolved, not receive invented tags or a misleading description. A successful request can still leave accessibility failures when some targets are unsupported or the model abstains.
+
+Additional checks for this release:
+
+- Blank, nearly uniform, tiny, and extremely thin images should remain unresolved without being sent to the model. Such images are not automatically declared decorative.
+- Page-sized raster images are left unresolved as **needs OCR**. A page description is not a substitute for its text. Image-dominated pages with fewer than 200 extracted characters are conservatively flagged; this can also flag full-page photographs.
+- Spanish documents with a missing or incorrect document language should use the corrected language for new descriptions.
+- More than eight eligible missing descriptions should produce bounded partial progress, not an HTTP 400. Remaining Figures stay unresolved.
+- A transient generation failure should leave a readable failed AI outcome while retaining verified deterministic repairs. Cache, provenance, or verification failures still preserve the previous download.
 
 When reporting a problem, include the checker version, browser, time and time zone, whether AI was selected, the displayed error or provenance run ID, and the expected versus actual result. Share source PDFs, output PDFs, and reports only through an approved channel.
 
@@ -56,8 +64,9 @@ When reporting a problem, include the checker version, browser, time and time zo
 
 AI alt text is a constrained pilot:
 
-- **Document limit:** at most eight Figures needing generated descriptions. More than eight rejects the AI request before any model calls; it does not process the first eight. Use deterministic-only remediation or a smaller PDF.
-- **Shared limits:** 100 uncached model attempts per UTC day and two simultaneous AI remediations per application process. Busy or exhausted-budget requests return HTTP 429; leave AI unchecked to continue with deterministic repairs. Cached responses do not consume new generation attempts.
+- **Document limit:** at most eight eligible Figures are selected for description per request, in document order. Further Figures remain unresolved. Low-content and page-sized raster guards run before model calls.
+- **Shared limits:** 100 uncached model attempts per UTC day, including retries, and two simultaneous AI remediations per application process. Busy requests return HTTP 429. Generation-budget exhaustion is reported in the AI outcomes while deterministic repairs remain available. Cached responses do not consume new generation attempts.
+- **Safe output scope:** no OCR is added. Generated descriptions must not transcribe unverified personal details, identifiers, dates, amounts, or chart values from images. Charts receive qualitative descriptions; logos are constrained to short descriptions. These guards reduce risk but do not prove semantic accuracy.
 - **Unsupported inputs:** untagged scans, missing Figure associations, grouped/vector/inline/Form images, and cropped, mirrored, rotated, layered, or other unsupported presentations remain unresolved. The app does not describe potentially different raw pixels.
 
 The current release does not generate document titles, semantic tags, or searchable text for scanned pages. It also does not fully verify description accuracy, reading order, visual contrast, or assistive-technology usability. Qualified accessibility and assistive-technology review remains necessary for a complete evaluation.
@@ -68,11 +77,21 @@ The browser workflow processes uploads in temporary storage and active-session m
 
 Download your result before selecting **Home / New upload**, which clears the session and removes its app-managed output. Audits and remediation without AI consent make no model calls. With consent, eligible images, document title, limited page text, and language are sent to the configured regional Azure model.
 
-Generated descriptions and provenance are stored privately for seven days; physical deletion is asynchronous. Session reset does **not** delete this AI cache. The app does not store input images, page context, or source PDFs in that cache. Azure model processing/monitoring follows separate service data-handling terms; seven days is the app's Blob policy, not a promise of zero provider retention. Use only documents approved for upload and the selected processing in this shared test environment.
+Generated descriptions and provenance are stored privately for seven days; physical deletion is asynchronous. Session reset does **not** delete this AI cache. A cached response is reused, but identical generation after cache expiry is not guaranteed, even with temperature zero and a fixed seed. The app does not store input images, page context, or source PDFs in that cache. Azure model processing/monitoring follows separate service data-handling terms; seven days is the app's Blob policy, not a promise of zero provider retention. Use only documents approved for upload and the selected processing in this shared test environment.
 
 Local command-line tools and the alternative Azure Functions workflow have different storage behavior. See the [developer guide](docs/developer-guide.md) for details.
 
-## Latest follow-up checks
+## Release checks (2.5.1)
+
+December 2, 2026:
+
+- **94 local tests and 92 exact-production-image tests passed**, with clean type and dependency checks.
+- **173 available PDFs were retested without AI:** 172 succeeded with no repeatability, hash, or result-matrix invariant failures. The same previously corrupt source remains unreadable.
+- **58 results for the images-of-text criterion (1.4.5) changed from out of scope to fail** under the more conservative OCR-prerequisite mapping. These are stricter findings, not new PDF damage; deterministic repair actions were unchanged.
+
+The [developer guide](docs/developer-guide.md) records detailed release evidence and validation limits. Synthetic AI checks do not establish description accuracy or accessibility conformance.
+
+## Previous follow-up checks (2.5.0)
 
 November 17, 2026 (UTC), against the hosted 2.5.0 pilot:
 
@@ -84,7 +103,7 @@ These follow-up AI checks used synthetic PDFs, not customer documents. They are 
 
 ## What's next
 
-Expand beyond the initial vision-alt-text pilot only with stronger rendering/association support and appropriate validation. Generated titles, semantic tagging, OCR, broader assessments, and independent whole-page render comparisons remain future work; they are not included in this release.
+The next milestone needs shared layout extraction, structure writing/validation, and independent render comparison before expanding into OCR, digital-PDF tagging, and heading-based bookmarks/titles. These capabilities are not included in this safety release. General-image caches remain context-aware; identical images in different contexts can still receive different descriptions.
 
 ## More information
 

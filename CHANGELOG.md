@@ -4,6 +4,20 @@ Customer-visible improvements to the PDF Accessibility Checker and Remediator. V
 
 For current capabilities and limitations, see the [project overview](README.md). Implementation details and validation evidence are in the [developer guide](docs/developer-guide.md); earlier engineering notes remain in the [technical archive](docs/archive/technical-change-history.md).
 
+## Checker version 2.5.1 - December 2, 2026
+
+### AI safety and reliability
+
+- Reject tiny, extremely thin, blank/near-uniform, and page-sized raster inputs before generation. Leave these unresolved rather than inventing descriptions or automatically declaring them decorative.
+- Use the resolved document language when language repair is planned, while preserving explicit Figure language.
+- Process safe Figures independently, up to eight per request. Keep unresolved image associations and OCR prerequisites failed; map image-only failures to 1.4.5 without claiming complete images-of-text coverage.
+- Bound provider retries and validation feedback, record explicit generation settings, charge each attempt to the shared budget, and invalidate older cached descriptions through prompt/schema versions.
+- Keep verified deterministic repairs when generation cannot complete; storage, cache, provenance, or verification errors remain transactional failures.
+- Distinguish generated descriptions from verified accuracy, add session-isolated source thumbnails, disclose shared cache behavior, and avoid returning raw processing exceptions.
+- Advance audit/remediation schema to 9 and ruleset to 2026.12.1.
+
+This release does not add OCR, tag creation, title/bookmark generation, independent render comparison, or a semantic-correctness guarantee. General-image caching remains context-aware; context-independent logo reuse is not implemented.
+
 ## Checker version 2.5.0 - November 16, 2026
 
 ### Optional AI image descriptions

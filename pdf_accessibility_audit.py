@@ -65,9 +65,9 @@ class AuditReport:
 
 
 WEIGHTS = {"critical": 10, "high": 7, "medium": 4, "low": 1}
-AUDIT_SCHEMA_VERSION = 8
-CHECKER_VERSION = "2.5.0"
-RULESET_VERSION = "2026.11.3"
+AUDIT_SCHEMA_VERSION = 9
+CHECKER_VERSION = "2.5.1"
+RULESET_VERSION = "2026.12.1"
 ACROBAT_RULE_IDS = (
     "ACR-DOC-001", "ACR-DOC-002", "ACR-DOC-003", "ACR-DOC-004",
     "ACR-DOC-005", "ACR-DOC-006", "ACR-DOC-007", "ACR-DOC-008",
@@ -530,6 +530,7 @@ def audit_pdf(pdf_path: str | Path) -> AuditReport:
     extracted_text_hash = hashlib.sha256()
     image_count = 0
     informative_image_count = 0
+    page_text_lengths: list[int] = []
     for page_number, page in enumerate(reader.pages, start=1):
         page_images, informative_images = _page_image_inventory(page, reader)
         image_count += page_images
@@ -543,6 +544,7 @@ def audit_pdf(pdf_path: str | Path) -> AuditReport:
         extracted_text_hash.update(len(encoded_text).to_bytes(8, "big"))
         extracted_text_hash.update(encoded_text)
         extracted = raw_text.strip()
+        page_text_lengths.append(len(extracted))
         if not extracted:
             no_text_pages.append(page_number)
             if page_images > 0:
@@ -556,6 +558,16 @@ def audit_pdf(pdf_path: str | Path) -> AuditReport:
         element for element in figures
         if not is_meaningful_alt(_text(element.get("/Alt")) or _text(element.get("/ActualText")))
     ]
+    image_bindings = []
+    if informative_image_count:
+        # Import lazily because Figure binding uses the audit's structure helpers.
+        from pdf_accessibility_figures import figure_image_targets
+        image_bindings, _ = figure_image_targets(reader, include_described=True)
+        scanned_pages = sorted(set(scanned_pages) | {
+            image.page_index + 1 for image in image_bindings
+            if image.page_coverage >= 0.65 and page_text_lengths[image.page_index] < 200
+        })
+    image_associations_complete = len(image_bindings) == informative_image_count
     annotations = _annotations(reader)
     links = [item for item in annotations if item.get("/Subtype") == "/Link"]
     media = [item for item in annotations if item.get("/Subtype") in {"/Movie", "/Sound", "/RichMedia", "/Screen"}]
@@ -621,7 +633,7 @@ def audit_pdf(pdf_path: str | Path) -> AuditReport:
         findings.append(_finding(check_id, category, name, status, severity, details, remediation, pages, source))
 
     add("ACR-DOC-001", "Document", "Accessibility permission flag", "pass" if accessibility_allowed else "fail", "high", "The document permits assistive-technology text and graphics extraction." if accessibility_allowed else "The encrypted document does not grant assistive-technology extraction permission.", "Remove security restrictions that prevent assistive-technology access.")
-    add("ACR-DOC-002", "Document", "Image-only PDF", "not_applicable" if not image_count else ("fail" if scanned_pages else "pass"), "critical", f"Found {len(scanned_pages)} image-only page(s) without extractable text." if scanned_pages else (f"Found {image_count} image object(s); no image-only pages were detected." if image_count else "No image objects were detected; image-only testing does not apply."), "Run OCR and verify the recognized text and reading order.", scanned_pages or None)
+    add("ACR-DOC-002", "Document", "Image-only PDF", "not_applicable" if not image_count else ("fail" if scanned_pages else "pass"), "critical", f"Found {len(scanned_pages)} image-only or page-sized raster page(s) with insufficient accessible text; needs OCR or an equivalent verified text layer." if scanned_pages else (f"Found {image_count} image object(s); no image-only pages were detected." if image_count else "No image objects were detected; image-only testing does not apply."), "Run OCR and verify the recognized text and reading order.", scanned_pages or None)
     add("ACR-DOC-003", "Document", "Tagged PDF", "pass" if fully_tagged else "fail", "critical", "The catalog identifies a tagged document with a structure tree." if fully_tagged else "The document lacks a complete tagged-document declaration and structure tree.", "Create and validate a semantic structure tree.")
     add("ACR-DOC-004", "Document", "Logical Reading Order", "out_of_scope", "critical", "Reading-order quality requires semantic and assistive-technology review.", "Verify the tag order against the intended visual and spoken order.")
     if not language:
@@ -694,7 +706,7 @@ def audit_pdf(pdf_path: str | Path) -> AuditReport:
     alt_without_content = [element for element in alt_elements if element.get("/K") is None]
     alt_hiding_annotation = [element for element in alt_elements if _contains_object_reference(element.get("/K"))]
     other_alt_missing = [element for role, element, _ in roles if role in {"Formula", "Form"} and not (_text(element.get("/Alt")) or _text(element.get("/ActualText")))]
-    add("ACR-ALT-001", "Alternate Text", "Figures alternate text", "not_applicable" if not figures and not informative_image_count else ("pass" if figures and not figures_without_alt else "fail"), "high", f"Found {len(figures)} tagged figure(s); {len(figures_without_alt)} lack a meaningful text alternative." if figures else f"Found {informative_image_count} non-Artifact image occurrence(s) without verifiable Figure tags; {image_count - informative_image_count} Artifact occurrence(s).", "Add concise equivalent text to informative figures and artifact decorative images.", source=SOURCE_REQUIREMENTS["alt"])
+    add("ACR-ALT-001", "Alternate Text", "Figures alternate text", "not_applicable" if not figures and not informative_image_count else ("pass" if figures and not figures_without_alt and image_associations_complete else "fail"), "high", f"Found {len(figures)} tagged figure(s); {len(figures_without_alt)} lack a meaningful text alternative. Verified {len(image_bindings)} of {informative_image_count} informative raster occurrence associations. Description accuracy is not verified; unsupported associations remain unresolved.", "Add concise equivalent text to informative figures and artifact decorative images.", source=SOURCE_REQUIREMENTS["alt"])
     add("ACR-ALT-002", "Alternate Text", "Nested alternate text", "not_applicable" if not alt_elements else ("fail" if nested_alt else "pass"), "medium", f"Found {len(nested_alt)} element(s) with nested alternate text." if alt_elements else "No alternate-text elements were detected; nested-alt testing does not apply.", "Keep alternate text on the appropriate outermost semantic element.", source=SOURCE_REQUIREMENTS["alt"])
     add("ACR-ALT-003", "Alternate Text", "Associated with content", "not_applicable" if not alt_elements else ("fail" if alt_without_content else "pass"), "high", f"Found {len(alt_without_content)} alternate-text element(s) without associated content." if alt_elements else "No alternate-text elements were detected; association testing does not apply.", "Associate alternate text with actual marked content.", source=SOURCE_REQUIREMENTS["alt"])
     add("ACR-ALT-004", "Alternate Text", "Hides annotation", "not_applicable" if not alt_elements else ("fail" if alt_hiding_annotation else "pass"), "high", f"Found {len(alt_hiding_annotation)} alternate-text element(s) containing annotation references." if alt_elements else "No alternate-text elements were detected; annotation-hiding testing does not apply.", "Move annotation objects outside alternate-text containers.", source=SOURCE_REQUIREMENTS["alt"])
@@ -863,9 +875,10 @@ def write_html(
         ai_consent = (
             '<p><label><input type="checkbox" name="allow_ai" value="true"> '
             'Allow Azure AI to receive eligible images, document title, limited page text and language to generate Figure alt text.</label></p>'
-            '<p>Optional: at most 8 eligible images per document and 100 uncached calls per UTC day across this pilot. '
+            '<p>Optional: at most 8 eligible Figures are processed per request; remaining Figures stay unresolved. There are 100 uncached attempts per UTC day across this pilot, including retries. '
             'Generated descriptions and provenance are stored privately for seven days; deletion is asynchronous. '
             'Session reset does not delete this AI cache. Missing tag trees, grouped/vector/inline/Form figures and OCR are not repaired. '
+            'Tiny, blank and page-sized raster images are not described. Generated wording is applied but its accuracy is not verified. '
             'Only documents approved for this processing may be used. Leave unchecked for deterministic-only repairs.</p>'
             if ai_available else '<p>AI alt-text remediation is not enabled on this host. This run uses deterministic repairs only.</p>'
         )

@@ -2,7 +2,7 @@
 
 This guide covers setup, interfaces, implementation boundaries, and release-validation evidence. For an introduction and the browser walkthrough, start with the [project overview](../README.md). See the [changelog](../CHANGELOG.md) for customer-facing release notes.
 
-This repository contains a standalone Python application that deterministically checks PDF files, applies a limited set of safe remediations, and verifies the resulting PDF with the same ruleset. Version 2.5.0 adds optional vision-generated Figure alternatives; the application, not the model, performs and verifies every PDF edit.
+This repository contains a standalone Python application that deterministically checks PDF files, applies a limited set of safe remediations, and verifies the resulting PDF with the same ruleset. Version 2.5.1 hardens the optional vision-generated Figure alternatives introduced in 2.5.0; the application, not the model, performs and verifies every PDF edit.
 
 Deterministic auditing and remediation do not require an LLM, Microsoft Foundry, an external accessibility service, or an external audit report. AI requires an explicitly enabled backend and per-request consent; an audit never invokes the model.
 
@@ -100,7 +100,7 @@ Human and assistive-technology review remains necessary for semantic quality, re
 
 ### Current validation behavior
 
-The source checker is 2.5.0 (ruleset 2026.11.3, schema 8). The deployment evidence below identifies the verified hosted build. Partial-coverage criterion passes are explicitly labeled **Pass (partial coverage)** in both reports. Bookmarks can satisfy multi-page bypass-navigation prerequisites, any image-only page fails the image-only check even in a mixed document, and placeholder/filename titles and field labels are rejected more strictly.
+The source checker is 2.5.1 (ruleset 2026.12.1, schema 9). The deployment evidence below identifies verified hosted builds. Partial-coverage criterion passes are explicitly labeled **Pass (partial coverage)** in both reports. Bookmarks can satisfy multi-page bypass-navigation prerequisites, image-only/scan-suspect pages fail the OCR prerequisite even in a mixed document, and placeholder/filename titles and field labels are rejected more strictly.
 
 Image inventory counts painted occurrences, including nested Form XObjects and inline images, rather than unused resource entries. `images`, `informative_images`, and `artifact_images` distinguish total painted occurrences from non-Artifact and explicitly decorative content. Existing Artifact markings exclude those images from the Figure-alt requirement, not from scanned-page detection. Figure alternatives must contain 4-1000 characters, include letters, and not be generic placeholders or filenames. These syntactic validators do not establish description accuracy. Malformed image-content inspection is reported as an input error, not silently counted as zero.
 
@@ -218,11 +218,17 @@ For AI on an enabled deployment, send `X-Remediator-Allow-AI: true`. Omit it or 
 
 The model describes pixels; it cannot edit PDFs or execute tools. Only existing Figures with an unambiguous page-level MCID and exact ParentTree ownership are eligible. Each Figure must paint exactly one complete, upright, non-Artifact raster XObject inside both MediaBox and CropBox, with approximately preserved aspect ratio. Cropping, reflection, skew/rotation, rotated pages, external graphics state, optional-content layers, stencil masks, missing/ambiguous associations, inline images, Form-scoped images, vector/grouped figures, and missing tag trees remain explicitly unresolved. These cases need a future renderer, not descriptions of potentially different raw pixels. Meaningful existing descriptions are preserved.
 
-The number of safely bound raster Figures must equal the audit's total informative image occurrences before any AI edit is allowed. This conservative document-wide gate prevents the existing partial-coverage checker from gaining a misleading new pass while unassociated images remain.
+Safe Figures are processed independently. The checker now requires every informative raster occurrence to have a supported association before the document-wide Figure-alt check can pass; unsupported or unassociated images therefore cannot disappear behind partial AI progress. This conservative association check can leave existing grouped/transformed Figures failed even when their original descriptions are preserved.
+
+Before any model call or budget reservation, reject normalized images with a side below 32 pixels, aspect ratio at least 20:1, or near-uniform color (each sampled color channel has at least 98% of pixels within eight levels of its modal value). Do not automatically mark them Artifact. Raster Figures covering at least 65% of the page require OCR and are never described by this service. The audit additionally flags those pages when fewer than 200 text characters were extracted; this conservative prerequisite can flag full-page photographs. An image-only/OCR-prerequisite failure feeds both 1.1.1 and 1.4.5; other images-of-text cases remain out of scope.
 
 Inputs are normalized RGB PNGs of at most 1024 pixels per side, without copied image metadata; decoding rejects images above 20 megapixels. At most 4,000 characters of title/page-text context and the validated document/Figure language accompany each image. Document and image instructions are treated as untrusted content, not system instructions. This is a safeguard, not a guarantee against all prompt injection.
 
-Strict structured responses undergo local description validation. Abstentions are reported without inserting placeholder alternatives. For accepted content, application code writes `/Alt`, re-audits, verifies unchanged page count and extracted text, checks each Figure's exact association/description/image hash, and persists provenance before atomically publishing the candidate. A model, cache, storage, or verification failure preserves the previous output. A persisted **verified-candidate** manifest proves candidate verification, not that every later publication/download succeeded.
+Strict structured responses undergo local description validation. Text-dominant content must abstain as `needs_ocr`; generated wording must not transcribe unverified image text/personal details, and digit-containing/quoted descriptions are rejected. Chart descriptions are qualitative in this no-OCR release; logo descriptions are limited to 125 characters. These syntactic/prompt guards cannot prove semantic accuracy. The effective language includes a planned document-language repair, unless the Figure declares its own language.
+
+For accepted content, application code writes `/Alt`, re-audits, verifies unchanged page count and extracted text, checks each Figure's exact association/description/image hash, and persists provenance before atomically publishing the candidate. Exhausted recoverable generation attempts or daily budget produce explicit failed Figure outcomes while retaining verified deterministic work. Further generation stops after a recoverable failure. Cache/storage/provenance corruption, identity mismatch, and verification failures still preserve the previous output. A persisted **verified-candidate** manifest proves candidate verification, not that every later publication/download succeeded.
+
+Browser previews are generated on demand from the active session's source bytes at `/figure-preview?index=N`; the Figure must appear in that session's AI results and have a safe binding. PNG responses are no-store and are not written into the JSON, Blob cache/provenance, or standalone HTML. Reset removes access to the source/previews. Generated actions and criterion completion are labeled `Generated and applied; accuracy not verified`.
 
 Generated descriptions are applied automatically after opt-in; there is no mandatory review queue. Deterministic validation cannot establish semantic accuracy or complete accessibility. Qualified review remains necessary for conformance evaluation.
 
@@ -252,11 +258,11 @@ Without per-request consent, remediation stays deterministic even on an AI-enabl
 
 ### Limits, data handling, and observability
 
-- At most eight Figures needing generated descriptions per document. A request exceeding that limit is rejected before any model calls, preserving the previous result; use deterministic-only remediation or a smaller PDF.
+- At most eight eligible missing descriptions are selected per request, in Figure order; remaining Figures stay unresolved. Guarded images do not consume these slots. The document planning deadline is 90 seconds; an in-flight bounded provider request may complete after that deadline, but no later Figure generation starts.
 - Two simultaneous AI remediations per application process, shared by browser and API. Excess requests return HTTP 429 before image decoding. This is not a distributed concurrency limit.
 - A Blob ETag-controlled budget reserves at most 100 uncached model attempts per UTC day across instances sharing this container. Failed attempts are not refunded; cache hits remain available after exhaustion.
-- Model calls time out after 15 seconds with no automatic retries. Storage connection/read timeouts and retry counts are bounded. Quota exhaustion, provider failure, and storage failure are explicit errors, not fabricated successful fixes.
-- Private response caching lasts seven days. The key includes normalized image/context hashes, language, endpoint/deployment/model pin, prompt version, and schema version. Prompt/schema contract changes must also bump their version constants to invalidate reuse. Conditional writes return the canonical winner on races.
+- Model generation has at most two attempts within a shared 30-second deadline, with transient transport/429/5xx retry or validation feedback, not hidden SDK retries. Each attempt reserves budget; intervening budget-storage time consumes that deadline. Initial cache lookup and final persistence are outside it. Storage connection/read timeouts and retry counts remain bounded, but a synchronous transport that ignores its timeout cannot be forcibly cancelled.
+- Private response caching lasts seven days. The key includes normalized image/context hashes, language, endpoint/deployment/model pin, prompt/schema versions, and explicit generation settings. Temperature zero and a fixed seed are recorded but do not guarantee identical generation after cache expiry. Prompt/schema contract changes must bump version constants. Conditional writes return the canonical winner on races. Context-independent logo alias reuse remains future work.
 - Cache/provenance do not persist input images, page text/context, or source PDFs. They do persist generated text, hashes, language, model/prompt/schema identifiers, request/response identifiers, usage, and per-action outcomes.
 - Private cache, provenance, and daily-budget blobs have seven-day lifecycle rules. Cache expiry is checked on reads; physical lifecycle deletion is asynchronous. Session reset deletes the browser output, not those blobs.
 - Azure model processing/content filtering has its own [service data-handling terms](https://learn.microsoft.com/azure/ai-foundry/responsible-ai/openai/data-privacy); the app's seven-day Blob policy is not a promise of zero provider retention.
@@ -292,7 +298,26 @@ az deployment group create `
 
 For rollback, disable AI with `ADA_LLM_ENABLED=false` and restore the previously verified 2.4.2 image below. This does not delete private AI resources, their fixed networking costs, or retained derived content. Do not delete shared networking or existing hosting resources as part of application rollback.
 
-## Verified Azure deployment (2.5.0)
+## Validated release image (2.5.1)
+
+December 2, 2026:
+
+- Image: `crpdfadastaging33f3.azurecr.io/pdf-ada-remediator:llm251-20261202-b22d041`
+- Production digest: `sha256:01b52f6cd14d14fa6fb093ead7ac6c5a1e076f8994fdae79edbbf1bb3cf7cac8`
+- Application fingerprint: `b22d041f20517093eae9229ba31b7468ccf6ad575fb3891c40a29772c3ca2369`
+- Checker `2.5.1`, ruleset `2026.12.1`, audit/remediation schema `9`
+- Production ACR build `cc18`; exact-image validation build `cc19`
+- Container Python `3.12.16`, pypdf `6.21.4`, OpenAI `2.54.0`, Pillow `12.3.0`, non-root UID `999`
+
+All **94 local tests** and **92 production-compatible tests** passed, with zero Pyright errors/warnings and no broken package requirements. Only the two Git-dependent corpus-runner tests were excluded from the image suite. The validation child checked all eight packaged application/requirements hashes without replacing production modules; that child is not the deployment image.
+
+The fresh deterministic corpus run used the same **173 available inputs and source hashes** as 2.5.0. **172 succeeded**, all five repeatability/hash/matrix invariants passed, and the same corrupt `pdf_files/sample_remediated.pdf` failed. The expected corrupt-input error makes the corpus command exit 1; there were no new processing errors. Evidence is in the ignored `reports/hardening-251-deterministic` directory.
+
+Across **8,600 criterion outcomes**, the only changes were **58 results for 1.4.5 from out of scope to fail**, reflecting the newly mapped OCR prerequisite. All other criterion outcomes and every deterministic repair action were unchanged; both releases applied 57 language repairs. Sixteen document scores changed as a consequence of the stricter findings, not additional PDF edits.
+
+The saved customer review contains 157 audit records, but none of their source hashes exactly matches the available 173-input manifest. This is **not a fresh rerun of the customer's exact 157 inputs**. Customer PDFs were not submitted for live AI testing.
+
+## Historical verified Azure deployment (2.5.0)
 
 Verified November 16, 2026 Pacific time (November 17 UTC):
 

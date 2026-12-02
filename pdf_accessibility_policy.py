@@ -105,7 +105,7 @@ WCAG_21_AA_CRITERIA = (
 )
 
 RULE_WCAG_MAP = {
-    "ACR-DOC-002": ("1.1.1",),
+    "ACR-DOC-002": ("1.1.1", "1.4.5"),
     "ACR-DOC-003": ("1.3.1", "1.3.2", "4.1.2"),
     "ACR-DOC-004": ("1.3.2",),
     "ACR-DOC-005": ("3.1.1",),
@@ -160,6 +160,7 @@ WCAG_STATUS_LABELS = {
 }
 
 WCAG_COMPLETION_LABELS = {
+    "generated_applied": "Generated and applied; accuracy not verified",
     "automatically_remediated": "Automatically remediated and verified",
     "already_passed": "Already passed",
     "not_remediated": "Not remediated",
@@ -184,7 +185,7 @@ WCAG_POLICY = {
     "1.4.2": ("out_of_scope_if", "dynamic_content", "Audio-control behavior requires media playback testing.", ()),
     "1.4.3": ("mapped", "", "Reliable contrast measurement requires rendering and visual context not implemented here.", ()),
     "1.4.4": ("out_of_scope", "", "Text-resize behavior requires rendered-viewer testing.", ()),
-    "1.4.5": ("out_of_scope_if", "images", "Distinguishing informative images of text from other images requires interpretation.", ("PDF7",)),
+    "1.4.5": ("mapped", "", "Image-only and page-sized raster pages with insufficient accessible text fail the OCR prerequisite. Other images of text remain outside this check's coverage.", ("PDF7",)),
     "1.4.10": ("out_of_scope", "", "Reflow quality requires rendered-viewer and semantic structure testing.", ()),
     "1.4.11": ("out_of_scope", "", "Non-text contrast requires rendered visual analysis.", ()),
     "1.4.12": ("out_of_scope", "", "Text-spacing behavior requires rendered-viewer testing.", ()),
@@ -269,6 +270,8 @@ def build_wcag_results(
         check_ids = _criterion_rule_ids(item.criterion)
         mode, evidence_key, rationale, techniques = WCAG_POLICY[item.criterion]
         statuses = [findings_by_id[check_id].status for check_id in check_ids if check_id in findings_by_id]
+        if item.criterion == "1.4.5":
+            statuses = ["out_of_scope" if value == "pass" else value for value in statuses]
         if statuses:
             status = _aggregate_status(statuses)
         elif mode == "not_applicable":
@@ -284,6 +287,7 @@ def build_wcag_results(
             or mode != "mapped"
             or any(value == "out_of_scope" for value in statuses)
             or _test_method(check_ids) != "Automated"
+            or item.criterion in {"1.1.1", "1.4.5"}
         ):
             coverage = "additional_review"
         else:

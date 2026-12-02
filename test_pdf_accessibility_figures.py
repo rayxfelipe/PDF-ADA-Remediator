@@ -28,7 +28,7 @@ import pdf_accessibility_workflow as workflow
 from test_pdf_accessibility_remediator import _mixed_content_writer
 
 
-def _figure_writer(count: int = 1) -> PdfWriter:
+def _figure_writer(count: int = 1, *, size: tuple[int, int] = (128, 128), uniform: bool = False) -> PdfWriter:
     writer = _mixed_content_writer()
     page = writer.pages[0]
     page.mediabox.upper_right = (max(72, count * 24), 72)
@@ -40,12 +40,12 @@ def _figure_writer(count: int = 1) -> PdfWriter:
     images = DictionaryObject()
     for index in range(count):
         image = DecodedStreamObject()
-        image.set_data(bytes([index % 256]))
+        image.set_data(bytes([index % 256]) * (size[0] * size[1]) if uniform else bytes([0, 255]) * ((size[0] * size[1] + 1) // 2))
         image.update({
             NameObject("/Type"): NameObject("/XObject"),
             NameObject("/Subtype"): NameObject("/Image"),
-            NameObject("/Width"): NumberObject(1),
-            NameObject("/Height"): NumberObject(1),
+            NameObject("/Width"): NumberObject(size[0]),
+            NameObject("/Height"): NumberObject(size[1]),
             NameObject("/ColorSpace"): NameObject("/DeviceGray"),
             NameObject("/BitsPerComponent"): NumberObject(8),
         })
@@ -58,7 +58,8 @@ def _figure_writer(count: int = 1) -> PdfWriter:
             NameObject("/K"): NumberObject(index),
         })
         figures.append(writer._add_object(element))
-        paints.append(f"/Figure <</MCID {index}>> BDC q 20 0 0 20 {index * 24} 8 cm /Im{index} Do Q EMC")
+        scale_x, scale_y = 20 * size[0] / max(size), 20 * size[1] / max(size)
+        paints.append(f"/Figure <</MCID {index}>> BDC q {scale_x:g} 0 0 {scale_y:g} {index * 24} 8 cm /Im{index} Do Q EMC")
     paragraph = writer._add_object(DictionaryObject({
         NameObject("/Type"): NameObject("/StructElem"),
         NameObject("/S"): NameObject("/P"),
@@ -192,7 +193,8 @@ class FigureAltRemediationTests(unittest.TestCase):
             self.assertEqual(figure_elements(PdfReader(output))[0]["/Alt"], service.descriptions[0])
             self.assertEqual(next(f.status for f in first.after_audit.findings if f.check_id == "ACR-ALT-001"), "pass")
             self.assertEqual(first.actions[-1].action_id, "generate-figure-alt-text")
-            self.assertEqual(first.actions[-1].result, "verified")
+            self.assertEqual(first.actions[-1].result, "applied_accuracy_unverified")
+            self.assertEqual(next(w.completion for w in first.wcag_results if w.criterion == "1.1.1"), "generated_applied")
             self.assertEqual(first.ai_run_id, "synthetic-run")
             self.assertEqual(first.ai_items[0]["status"], "applied")
             self.assertEqual(service.records[0]["items"][0]["status"], "verified_candidate")
@@ -235,9 +237,12 @@ class FigureAltRemediationTests(unittest.TestCase):
                     writer.write(source)
                     service = _FakeAltService()
                     result = remediate_pdf(source, output, alt_text_service=service)
-                    self.assertEqual(service.calls, 0)
-                    self.assertEqual(output.read_bytes(), source.read_bytes())
-                    self.assertFalse(result.actions)
+                    self.assertEqual(service.calls, int(kind == "unmarked_image"))
+                    if kind == "unmarked_image":
+                        self.assertEqual(next(w.status for w in result.after_audit.wcag_results if w.criterion == "1.1.1"), "fail")
+                    else:
+                        self.assertEqual(output.read_bytes(), source.read_bytes())
+                        self.assertFalse(result.actions)
                     if kind != "already_described":
                         self.assertTrue(result.ai_items)
 
@@ -260,16 +265,16 @@ class FigureAltRemediationTests(unittest.TestCase):
             service = _FakeAltService(["A ramp reaches the entrance.", None])
             report = remediate_pdf(source, output, alt_text_service=service)
             self.assertEqual(len(report.actions), 1)
-            self.assertEqual(report.actions[0].result, "verified")
+            self.assertEqual(report.actions[0].result, "applied_accuracy_unverified")
             self.assertEqual(next(f.status for f in report.after_audit.findings if f.check_id == "ACR-ALT-001"), "fail")
             self.assertEqual(report.ai_items[1]["status"], "abstained")
 
     def test_limits_and_generation_or_provenance_failure_never_publish_output(self) -> None:
         with TemporaryDirectory() as folder:
             source, output = Path(folder) / "source.pdf", Path(folder) / "output.pdf"
-            for kind in ("limit", "generation", "provenance"):
+            for kind in ("generation", "provenance"):
                 with self.subTest(kind=kind):
-                    _figure_writer(9 if kind == "limit" else 1).write(source)
+                    _figure_writer().write(source)
                     output.write_bytes(b"previous verified output")
                     service = _FakeAltService()
                     service.fail_generation = kind == "generation"
@@ -277,8 +282,75 @@ class FigureAltRemediationTests(unittest.TestCase):
                     with self.assertRaises((ValueError, LlmServiceError)):
                         remediate_pdf(source, output, alt_text_service=service)
                     self.assertEqual(output.read_bytes(), b"previous verified output")
-                    if kind == "limit":
-                        self.assertEqual(service.calls, 0)
+
+    def test_image_guards_skip_generation_and_preserve_unresolved_results(self) -> None:
+        for size in ((800, 8), (600, 600), (24, 24), (1, 1), (6, 400)):
+            with self.subTest(size=size), TemporaryDirectory() as folder:
+                source, output = Path(folder) / "source.pdf", Path(folder) / "output.pdf"
+                _figure_writer(size=size, uniform=True).write(source)
+                service = _FakeAltService()
+                report = remediate_pdf(source, output, alt_text_service=service)
+                self.assertEqual(service.calls, 0)
+                self.assertEqual(output.read_bytes(), source.read_bytes())
+                self.assertIn("visual content", report.ai_items[0]["reason"])
+                self.assertEqual(next(w.after_status for w in report.wcag_results if w.criterion == "1.1.1"), "fail")
+
+    def test_page_sized_scan_with_small_text_needs_ocr_and_is_not_described(self) -> None:
+        with TemporaryDirectory() as folder:
+            source, output = Path(folder) / "source.pdf", Path(folder) / "output.pdf"
+            writer = _figure_writer(size=(1000, 1000))
+            page = writer.pages[0]
+            content = page.get_contents()
+            assert content is not None
+            content.set_data(content.get_data().replace(b"20 0 0 20 0 8 cm", b"70 0 0 70 0 0 cm"))
+            page.replace_contents(content)
+            writer.write(source)
+            service = _FakeAltService()
+            report = remediate_pdf(source, output, alt_text_service=service)
+            self.assertEqual(service.calls, 0)
+            self.assertIn("needs OCR", report.ai_items[0]["reason"])
+            for criterion in ("1.1.1", "1.4.5"):
+                self.assertEqual(next(w.after_status for w in report.wcag_results if w.criterion == criterion), "fail")
+
+    def test_limit_applies_first_eight_and_leaves_ninth_failed(self) -> None:
+        with TemporaryDirectory() as folder:
+            source, output = Path(folder) / "source.pdf", Path(folder) / "output.pdf"
+            _figure_writer(9).write(source)
+            service = _FakeAltService()
+            report = remediate_pdf(source, output, alt_text_service=service)
+            self.assertEqual(service.calls, 8)
+            self.assertEqual([i["status"] for i in report.ai_items], ["applied"] * 8 + ["unresolved"])
+            self.assertEqual(next(w.after_status for w in report.wcag_results if w.criterion == "1.1.1"), "fail")
+            self.assertFalse(figure_elements(PdfReader(output))[-1].get("/Alt"))
+
+    def test_resolved_language_and_recoverable_provider_failure_keep_deterministic_repairs(self) -> None:
+        for declaration in (None, "en-US", "es-MX"):
+            with self.subTest(declaration=declaration), TemporaryDirectory() as folder:
+                source, output = Path(folder) / "source.pdf", Path(folder) / "output.pdf"
+                writer = _figure_writer()
+                if declaration is None:
+                    del writer._root_object["/Lang"]
+                else:
+                    writer._root_object[NameObject("/Lang")] = TextStringObject(declaration)
+                page = writer.pages[0]
+                content = page.get_contents()
+                assert content is not None
+                content.set_data(content.get_data().replace(
+                    b"The building entrance access map describes accessible routes for residents visiting the permit office.",
+                    b"Los residentes pueden solicitar permisos para construir viviendas y consultar los requisitos de accesibilidad del edificio. " * 4,
+                ))
+                page.replace_contents(content)
+                writer.write(source)
+                service = _FakeAltService()
+                with patch.object(service, "describe", wraps=service.describe) as describe:
+                    report = remediate_pdf(source, output, alt_text_service=service)
+                self.assertEqual(describe.call_args.args[2], "es-MX" if declaration == "es-MX" else "es")
+                with patch.object(service, "describe", side_effect=LlmServiceError("synthetic private detail", recoverable=True)):
+                    report = remediate_pdf(source, output, alt_text_service=service)
+                self.assertEqual(report.ai_items[0]["status"], "failed")
+                self.assertNotIn("synthetic private detail", json.dumps(report.ai_items))
+                self.assertEqual(next(w.after_status for w in report.wcag_results if w.criterion == "1.1.1"), "fail")
+                self.assertEqual(next(w.after_status for w in report.wcag_results if w.criterion == "3.1.1"), "pass")
 
     def test_browser_and_api_ai_require_opt_in_and_failures_preserve_download(self) -> None:
         service = _FakeAltService()
@@ -323,6 +395,18 @@ class FigureAltRemediationTests(unittest.TestCase):
                     report = json.load(response)
                 self.assertTrue(report["ai_requested"])
                 self.assertEqual(report["ai_run_id"], "synthetic-run")
+                with client.open(base + "/remediation-report", timeout=10) as response:
+                    html = response.read().decode()
+                self.assertIn("Generated and applied; accuracy not verified", html)
+                self.assertIn('/figure-preview?index=0', html)
+                with client.open(base + "/figure-preview?index=0", timeout=10) as response:
+                    self.assertEqual(response.headers["Content-Type"], "image/png")
+                    self.assertTrue(response.read().startswith(b"\x89PNG"))
+                other_session = build_opener(HTTPCookieProcessor(CookieJar()))
+                with self.assertRaises(HTTPError) as private_preview:
+                    other_session.open(base + "/figure-preview?index=0", timeout=10)
+                self.assertEqual(private_preview.exception.code, 404)
+                private_preview.exception.close()
                 with client.open(base + "/remediated.pdf", timeout=10) as response:
                     previous = response.read()
                 for consent in (False, True):
@@ -356,6 +440,9 @@ class FigureAltRemediationTests(unittest.TestCase):
                 with self.assertRaises(HTTPError) as failed:
                     client.open(Request(base + "/remediate", data=urlencode({"token": token.group(1), "allow_ai": "true"}).encode()), timeout=20)
                 self.assertEqual(failed.exception.code, 502)
+                failure_html = failed.exception.read().decode()
+                self.assertIn("Reference:", failure_html)
+                self.assertNotIn("temporarily unavailable", failure_html)
                 failed.exception.close()
                 with client.open(base + "/remediated.pdf", timeout=10) as response:
                     self.assertEqual(response.read(), previous)

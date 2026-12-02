@@ -4,7 +4,7 @@ import argparse
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict
-from io import BufferedIOBase
+from io import BufferedIOBase, BytesIO
 import json
 import logging
 import os
@@ -21,11 +21,14 @@ from pathlib import Path
 from threading import BoundedSemaphore, RLock
 from typing import Any
 from urllib.parse import parse_qs, quote, urlparse
+from PIL import Image
+from pypdf import PdfReader
 
 from pdf_accessibility_audit import PdfInputError, REMEDIATION_REPORTS_DIR, AuditReport, audit_pdf, write_html, write_json
 from pdf_accessibility_remediator import RemediationReport, remediate_pdf, write_remediation_html
 from pdf_accessibility_ui import APP_STYLES, app_footer, app_header
 from pdf_accessibility_llm import AltTextService, LlmServiceError
+from pdf_accessibility_figures import figure_image_png, figure_image_targets
 
 MAX_PDF_BYTES = int(os.getenv("PDF_MAX_UPLOAD_BYTES", str(20 * 1024 * 1024)))
 MULTIPART_OVERHEAD_BYTES = 64 * 1024
@@ -147,11 +150,12 @@ def apply_remediation(
     *,
     alt_text_service: AltTextService | None = None,
     json_url: str | None = None,
+    preview_url: str | None = None,
 ) -> RemediationReport:
     """Run remediation only after an explicit caller action."""
     with _ai_request_slot(alt_text_service):
         report = remediate_pdf(source_pdf, remediated_pdf_path, default_language, alt_text_service=alt_text_service)
-        write_remediation_html(report, remediation_html_path, download_url, home_url, json_url=json_url)
+        write_remediation_html(report, remediation_html_path, download_url, home_url, json_url=json_url, preview_url=preview_url)
     return report
 
 
@@ -293,6 +297,27 @@ def serve_workflow(remediated_pdf_path: Path | None, default_language: str, open
             self.end_headers()
             self.wfile.write(data)
 
+        def _processing_error(self, status_code: int, exc: Exception) -> None:
+            error_id = secrets.token_hex(6)
+            logging.getLogger(__name__).error(
+                "Workflow processing failed: id=%s status=%s exception_type=%s",
+                error_id, status_code, type(exc).__name__,
+            )
+            document = (
+                f'<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Request could not be completed</title><style>{APP_STYLES}</style></head>'
+                f'<body>{app_header("PDF Accessibility Checker and Remediator", "Request could not be completed")}'
+                '<main id="main-content" class="container"><h2>Request could not be completed</h2>'
+                '<p>Check the PDF and request settings, or retry later. Any previous verified download is unchanged.</p>'
+                f'<p>Reference: {error_id}</p><a href="/report.html">Return to the report</a></main>{app_footer()}</body></html>'
+            ).encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(document)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(document)
+
         def _audit_upload(self, content_type: str, body: bytes) -> None:
             state = self._state()
             filename, pdf_bytes = _parse_pdf_upload(content_type, body)
@@ -348,6 +373,7 @@ def serve_workflow(remediated_pdf_path: Path | None, default_language: str, open
                     "/new",
                     alt_text_service=alt_text_service if allow_ai else None,
                     json_url="/remediation.json",
+                    preview_url="/figure-preview",
                 )
                 document = remediation_html.read_bytes()
                 candidate.replace(output)
@@ -385,6 +411,20 @@ def serve_workflow(remediated_pdf_path: Path | None, default_language: str, open
                     self._send_bytes(state["remediation_html"], "text/html; charset=utf-8")
                 elif route == "/remediation.json" and state["remediation"] is not None:
                     self._send_bytes(json.dumps(asdict(state["remediation"])).encode("utf-8"), "application/json; charset=utf-8")
+                elif route == "/figure-preview" and state["remediation"] is not None and state["source_bytes"]:
+                    index = int(parse_qs(urlparse(self.path).query).get("index", ["-1"])[0])
+                    allowed = {item.get("figure_index") for item in state["remediation"].ai_items}
+                    reader = PdfReader(BytesIO(state["source_bytes"]))
+                    targets, _ = figure_image_targets(reader, include_described=True)
+                    target = next((item for item in targets if item.figure_index == index and index in allowed), None)
+                    if target is None:
+                        self.send_error(404)
+                        return
+                    with Image.open(BytesIO(figure_image_png(reader, target))) as image:
+                        image.thumbnail((240, 240))
+                        preview = BytesIO()
+                        image.save(preview, format="PNG")
+                    self._send_bytes(preview.getvalue(), "image/png")
                 elif route == "/remediated.pdf" and state["remediation"] is not None:
                     output = state["remediated_path"]
                     data = output.read_bytes()
@@ -398,7 +438,9 @@ def serve_workflow(remediated_pdf_path: Path | None, default_language: str, open
                 else:
                     self.send_error(404)
             except OSError as exc:
-                self.send_error(500, str(exc))
+                self._processing_error(500, exc)
+            except ValueError as exc:
+                self._processing_error(400, exc)
 
         def do_POST(self) -> None:
             route = urlparse(self.path).path
@@ -436,13 +478,13 @@ def serve_workflow(remediated_pdf_path: Path | None, default_language: str, open
                     self.send_error(exc.status_code, str(exc))
                     return
                 except LlmServiceError as exc:
-                    self.send_error(exc.status_code, str(exc))
+                    self._processing_error(exc.status_code, exc)
                     return
                 except ValueError as exc:
-                    self.send_error(400, str(exc))
+                    self._processing_error(400, exc)
                     return
                 except Exception as exc:
-                    self.send_error(500, f"Remediation failed: {exc}")
+                    self._processing_error(500, exc)
                     return
                 self.send_response(200)
                 self.send_header("Content-Type", "application/pdf")
@@ -479,7 +521,7 @@ def serve_workflow(remediated_pdf_path: Path | None, default_language: str, open
                 self.send_error(400, str(exc))
                 return
             except OSError as exc:
-                self.send_error(500, f"Upload processing failed: {exc}")
+                self._processing_error(500, exc)
                 return
             if not secrets.compare_digest(submitted, state["token"]):
                 self.send_error(403, "Invalid remediation request")
@@ -496,13 +538,13 @@ def serve_workflow(remediated_pdf_path: Path | None, default_language: str, open
                         state["busy"] = False
                         state["last_access"] = time.monotonic()
             except LlmServiceError as exc:
-                self.send_error(exc.status_code, str(exc))
+                self._processing_error(exc.status_code, exc)
                 return
             except ValueError as exc:
-                self.send_error(400, str(exc))
+                self._processing_error(400, exc)
                 return
             except Exception as exc:
-                self.send_error(500, f"Remediation failed: {exc}")
+                self._processing_error(500, exc)
                 return
             self.send_response(303)
             self.send_header("Location", "/remediation-report")

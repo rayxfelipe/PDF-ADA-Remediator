@@ -286,6 +286,10 @@ class AccessibilityRemediationTests(unittest.TestCase):
                     assert isinstance(element, DictionaryObject)
                     element[NameObject("/S")] = NameObject("/Figure")
                     element[NameObject("/Alt")] = TextStringObject(alt)
+                    content = writer.pages[0].get_contents()
+                    assert content is not None
+                    content.set_data(content.get_data().replace(b"q 20 0 0 20 8 8 cm /Im0 Do Q", b""))
+                    writer.pages[0].replace_contents(content)
                     source = Path(folder) / "figure.pdf"
                     writer.write(source)
                     report = audit_pdf(source)
@@ -357,7 +361,7 @@ class AccessibilityRemediationTests(unittest.TestCase):
             self.assertEqual(previous.read_bytes(), b"previous verified output")
             handler.path = "/remediated.pdf"
             previous.unlink()
-            with patch.object(handler, "send_response") as response, patch.object(handler, "send_error") as error:
+            with patch.object(handler, "send_response") as response, patch.object(handler, "_processing_error") as error:
                 handler.do_GET()
             response.assert_not_called()
             self.assertEqual(error.call_args.args[0], 500)
@@ -393,9 +397,9 @@ class AccessibilityRemediationTests(unittest.TestCase):
             first = audit_pdf(source)
             second = audit_pdf(source)
 
-        self.assertEqual(first.schema_version, 8)
-        self.assertEqual(first.checker_version, "2.5.0")
-        self.assertEqual(first.ruleset_version, "2026.11.3")
+        self.assertEqual(first.schema_version, 9)
+        self.assertEqual(first.checker_version, "2.5.1")
+        self.assertEqual(first.ruleset_version, "2026.12.1")
         self.assertEqual(first.file, "source.pdf")
         self.assertEqual(first.source_sha256, second.source_sha256)
         self.assertEqual(first.summary, second.summary)
@@ -1203,7 +1207,7 @@ class AccessibilityRemediationTests(unittest.TestCase):
             self.assertTrue(result["python_version"])
             self.assertTrue(result["pypdf_version"])
             self.assertEqual(result["langdetect_version"], "1.0.9")
-            self.assertEqual(result["checker_version"], "2.5.0")
+            self.assertEqual(result["checker_version"], "2.5.1")
             self.assertEqual(saved["rows"][0]["file"], "sample.pdf")
             self.assertTrue((outputs / "sample.pdf.json").is_file())
             self.assertTrue((outputs / "corpus-summary.csv").is_file())

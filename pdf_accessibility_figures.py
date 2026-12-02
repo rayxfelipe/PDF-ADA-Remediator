@@ -22,6 +22,7 @@ class FigureImage:
     mcid: int
     resource_name: str
     before: str
+    page_coverage: float = 0.0
 
     @property
     def target(self) -> str:
@@ -134,7 +135,7 @@ def _supported_placement(page: Any, image: DictionaryObject, transform: Transfor
     )
 
 
-def _marked_images(page: Any, reader: PdfReader) -> dict[int, str]:
+def _marked_images(page: Any, reader: PdfReader) -> dict[int, tuple[str, float]]:
     resources = _resolve(page.get("/Resources"))
     xobjects = _resolve(resources.get("/XObject")) if isinstance(resources, DictionaryObject) else None
     properties = _resolve(resources.get("/Properties")) if isinstance(resources, DictionaryObject) else None
@@ -142,7 +143,7 @@ def _marked_images(page: Any, reader: PdfReader) -> dict[int, str]:
     unsupported = [False]
     transforms = [Transformation()]
     starts: Counter[int] = Counter()
-    paints: dict[int, list[str | None]] = {}
+    paints: dict[int, list[tuple[str, float] | None]] = {}
     paint_operators = {b"Tj", b"TJ", b"'", b'"', b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*", b"sh", b"INLINE IMAGE"}
     for operands, operator in ContentStream(page.get_contents(), reader).operations:
         if operator in {b"BMC", b"BDC"}:
@@ -187,7 +188,10 @@ def _marked_images(page: Any, reader: PdfReader) -> dict[int, str]:
             if operator == b"Do" and operands and isinstance(xobjects, DictionaryObject) and not unsupported[-1]:
                 image = _resolve(xobjects.get(operands[0]))
                 if isinstance(image, DictionaryObject) and image.get("/Subtype") == "/Image" and _supported_placement(page, image, transforms[-1]):
-                    image_name = str(operands[0])
+                    a, _, _, d, _, _ = transforms[-1].ctm
+                    box = page.cropbox
+                    area = float(box.width) * float(box.height)
+                    image_name = (str(operands[0]), a * d / area if area > 0 else 1.0)
             paints.setdefault(mcid, []).append(image_name)
     if len(scopes) != 1 or len(unsupported) != 1:
         return {}
@@ -209,7 +213,7 @@ def figure_image_targets(
     nodes = _structure_nodes(_catalog(reader).get("/StructTreeRoot"))
     owners = Counter(reference for node, _ in nodes if (reference := _reference(node, pages)) is not None)
     figures = [node for node, _ in nodes if node.get("/S") == "/Figure"]
-    marked: dict[int, dict[int, str]] = {}
+    marked: dict[int, dict[int, tuple[str, float]]] = {}
     targets: list[FigureImage] = []
     unresolved: list[dict[str, Any]] = []
     for index, figure in enumerate(figures):
@@ -225,7 +229,7 @@ def figure_image_targets(
             resource = marked[page_index].get(mcid)
             reason = "The Figure is not one complete, upright, non-Artifact page-level raster with simple graphics state; cropped, transformed, layered, stencil, grouped, vector, inline and Form-scoped figures are not repaired."
             if resource is not None:
-                target = FigureImage(index, page_index, mcid, resource, before)
+                target = FigureImage(index, page_index, mcid, resource[0], before, resource[1])
                 if _parent_tree_matches(reader, target, figure):
                     targets.append(target)
                     continue
@@ -270,11 +274,31 @@ def figure_context(
     target: FigureImage,
     default_language: str,
     page_text: str,
+    resolved_language: str | None = None,
 ) -> tuple[str, str]:
     title = str(getattr(reader.metadata, "title", "") or "")[:200]
     context = f"Document title: {title}\nPage {target.page_index + 1} text (untrusted context):\n{page_text}"[:4000]
     element = figure_elements(reader)[target.figure_index]
-    language = str(_resolve(_inherited(element, "/Lang")) or _catalog(reader).get("/Lang") or default_language)
+    language = str(_resolve(element.get("/Lang")) or resolved_language or _resolve(_inherited(element, "/Lang")) or _catalog(reader).get("/Lang") or default_language)
     if not BCP47_PATTERN.fullmatch(language):
         language = default_language
     return context, language
+
+
+def figure_image_guard(target: FigureImage, png: bytes) -> str | None:
+    if target.page_coverage >= 0.65:
+        return "needs OCR: page-sized raster images are not described by this service."
+    with Image.open(BytesIO(png)) as image:
+        width, height = image.size
+        if min(width, height) < 32 or max(width, height) / min(width, height) >= 20:
+            return "Too little visual content to describe: image is tiny or extremely thin."
+        sample = image.convert("RGB")
+        sample.thumbnail((128, 128))
+        uniform = True
+        for histogram in (channel.histogram() for channel in sample.split()):
+            peak = max(range(256), key=histogram.__getitem__)
+            close = sum(histogram[max(0, peak - 8):min(256, peak + 9)])
+            uniform = uniform and close / (sample.width * sample.height) >= 0.98
+        if uniform:
+            return "Too little visual content to describe: image is blank or nearly uniform."
+    return None
