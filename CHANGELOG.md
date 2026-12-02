@@ -18,6 +18,8 @@ For current capabilities and limitations, see the [project overview](README.md).
 
 This release does not add OCR, tag creation, title/bookmark generation, independent render comparison, or a semantic-correctness guarantee. General-image caching remains context-aware; context-independent logo reuse is not implemented.
 
+Deployed and verified on December 2, 2026. All 94 local and 92 exact-image tests passed. The 173-input deterministic corpus retained 172 successes and the same known corrupt input, with zero invariant failures; 58 stricter 1.4.5 findings were the only criterion changes. Live deterministic checks and ten distinct synthetic AI cases passed.
+
 ## Checker version 2.5.0 - November 16, 2026
 
 ### Optional AI image descriptions

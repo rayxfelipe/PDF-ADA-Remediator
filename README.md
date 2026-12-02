@@ -88,6 +88,7 @@ December 2, 2026:
 - **94 local tests and 92 exact-production-image tests passed**, with clean type and dependency checks.
 - **173 available PDFs were retested without AI:** 172 succeeded with no repeatability, hash, or result-matrix invariant failures. The same previously corrupt source remains unreadable.
 - **58 results for the images-of-text criterion (1.4.5) changed from out of scope to fail** under the more conservative OCR-prerequisite mapping. These are stricter findings, not new PDF damage; deterministic repair actions were unchanged.
+- **Hosted 2.5.1 checks passed:** the deterministic upload/download/error/reset workflow and ten distinct synthetic AI cases, including Spanish language repair, guarded images, OCR abstention, qualitative charts, partial progress, consent, previews, and cached repeats. Only synthetic documents were used for live AI checks.
 
 The [developer guide](docs/developer-guide.md) records detailed release evidence and validation limits. Synthetic AI checks do not establish description accuracy or accessibility conformance.
 

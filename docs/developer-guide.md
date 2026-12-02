@@ -296,12 +296,13 @@ az deployment group create `
     appPrincipalId=99440b29-7a17-43f6-aaa6-e4a36ef98eb4
 ```
 
-For rollback, disable AI with `ADA_LLM_ENABLED=false` and restore the previously verified 2.4.2 image below. This does not delete private AI resources, their fixed networking costs, or retained derived content. Do not delete shared networking or existing hosting resources as part of application rollback.
+For application rollback, disable AI with `ADA_LLM_ENABLED=false` and restore the previous verified image by exact digest. The 2.5.1 rollback target is the 2.5.0 digest below; 2.4.2 remains the non-AI baseline. This does not delete private AI resources, their fixed networking costs, or retained derived content. Do not delete shared networking or existing hosting resources as part of application rollback.
 
-## Validated release image (2.5.1)
+## Verified Azure deployment (2.5.1)
 
-December 2, 2026:
+Deployed and verified December 2, 2026:
 
+- Application source commit: `335b4614a94aa01add78372a26812cb30ad37ceb`
 - Image: `crpdfadastaging33f3.azurecr.io/pdf-ada-remediator:llm251-20261202-b22d041`
 - Production digest: `sha256:01b52f6cd14d14fa6fb093ead7ac6c5a1e076f8994fdae79edbbf1bb3cf7cac8`
 - Application fingerprint: `b22d041f20517093eae9229ba31b7468ccf6ad575fb3891c40a29772c3ca2369`
@@ -316,6 +317,19 @@ The fresh deterministic corpus run used the same **173 available inputs and sour
 Across **8,600 criterion outcomes**, the only changes were **58 results for 1.4.5 from out of scope to fail**, reflecting the newly mapped OCR prerequisite. All other criterion outcomes and every deterministic repair action were unchanged; both releases applied 57 language repairs. Sixteen document scores changed as a consequence of the stricter findings, not additional PDF edits.
 
 The saved customer review contains 157 audit records, but none of their source hashes exactly matches the available 173-input manifest. This is **not a fresh rerun of the customer's exact 157 inputs**. Customer PDFs were not submitted for live AI testing.
+
+Live checks against the exact deployed production digest passed:
+
+- Health, checker/ruleset/schema, upload, audit, remediation, download matching local deterministic bytes, failed-upload preservation, reset-to-404, oversized browser upload (413), and oversized missing/wrong API-key requests (401).
+- Ten distinct synthetic AI cases: shapes; Spanish with missing language; Spanish with incorrect language; solid image; page-sized raster; nine Figures; safe Figures plus an unassociated image; no consent; a smaller text-heavy form; and a chart containing numeric labels.
+- Actual Spanish descriptions and their provenance used Spanish after language repair. The smaller form abstained with an OCR prerequisite; the chart received a qualitative description without numeric transcription. No semantic-accuracy guarantee is inferred from these examples.
+- Nine eligible Figures produced eight applied descriptions plus one unresolved outcome, not HTTP 400. Mixed associations allowed two safe descriptions while keeping the document alt-text criterion failed.
+- Shapes and eight-of-nine repeats used cached responses and produced byte-identical PDFs. Source thumbnails worked within the active session and returned 404 after reset. Every case preserved page count, extracted text and page content streams.
+- Existing managed-identity roles, private AI/storage configuration and ACR pull remained unchanged. No infrastructure, networking, secrets, model deployment or role changes were made. The prior 2.5.0 digest is retained for rollback.
+
+The authenticated live PDF API was not exercised because its existing key remains private; no key was retrieved. Its production-compatible tests and the live browser pipeline passed. Independent PDF rendering, semantic correctness and assistive-technology validation remain outside these functional checks.
+
+Corpus metadata identifies the pre-commit HEAD (`bacc974`) and dirty worktree; the application fingerprint and packaged-file hashes identify the exact tested source. Later documentation-only commits do not change the running image.
 
 ## Historical verified Azure deployment (2.5.0)
 
