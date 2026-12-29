@@ -8,7 +8,7 @@ The application helps you understand what improved and which issues remain. It i
 
 **[Open the test app](https://app-ada-remediator-poc-33f3poc.azurewebsites.net)**
 
-The last verified hosted release is **checker version 2.5.1**. The **2.5.2** hotfix in this repository is not deployed. These are application version numbers, not WCAG success criteria.
+The test app is running **checker version 2.5.2**. This is the application version, not a WCAG success criterion.
 
 1. **Upload a PDF** using the file picker or drag and drop. The default limit is 20 MB.
 2. **Review the accessibility report** to see detected issues and coverage limitations.

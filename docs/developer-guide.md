@@ -298,7 +298,7 @@ az deployment group create `
     appPrincipalId=99440b29-7a17-43f6-aaa6-e4a36ef98eb4
 ```
 
-For application rollback, disable AI with `ADA_LLM_ENABLED=false` and restore the previous verified image by exact digest. The 2.5.1 rollback target is the 2.5.0 digest below; 2.4.2 remains the non-AI baseline. This does not delete private AI resources, their fixed networking costs, or retained derived content. Do not delete shared networking or existing hosting resources as part of application rollback.
+For application rollback, restore the previous verified image by exact digest. The 2.5.2 rollback target is the 2.5.1 digest below; 2.4.2 remains the non-AI baseline. To disable AI independently, set `ADA_LLM_ENABLED=false`. Neither action deletes private AI resources, their fixed networking costs, or retained derived content. Do not delete shared networking or existing hosting resources as part of application rollback.
 
 ## Local verification (2.5.2)
 
@@ -306,7 +306,25 @@ For application rollback, disable AI with `ADA_LLM_ENABLED=false` and restore th
 - All 173 available inputs were rechecked without AI against the retained 2.5.1 corpus: 172 succeeded, the same corrupt input failed, and every per-file result row matched. There were no repeatability or hash invariant failures and no criterion or repair-action changes.
 - Offline replay used 17 synthetic cases and 15 bundled PDF copies from the December review. With mocked responses, 14 Figure alternatives applied to the seven letter copies after concise retries, and all eight scans remained guarded without a model call. The bundled copies are not byte-identical to the recorded live inputs; this does not establish live description quality or rerun the customer's exact 157-file set.
 
-2.5.2 has not been deployed.
+## Verified Azure deployment (2.5.2)
+
+Deployed to the [existing pilot](https://app-ada-remediator-poc-33f3poc.azurewebsites.net) on December 29, 2026 (UTC):
+
+- Application source commit: `41368d2d9ed6c123208144a1d6ec724b1269ce59`
+- Image: `crpdfadastaging33f3.azurecr.io/pdf-ada-remediator:llm252-41368d2`
+- Production digest: `sha256:cab3b086318dfe21d994beadfbeb48d44fc4f093858eed330ada5d2bdd4af19f`
+- Application fingerprint: `225e7325e0ff4c2e128f2741c3239fe741fffb92b6b9416db81fe48a527666db`
+- ACR production build `cc1a`; validation build `cc1b` passed all 96 production-compatible tests and matched all eight packaged source and requirements file hashes. The validation image was not deployed.
+- The App Service runs the pinned digest with managed-identity image pull enabled. Existing registry, model, and cache roles were reconfirmed. No infrastructure, networking, credentials, or model configuration changed. The 2.5.1 digest remains available in ACR for rollback.
+
+Live checks confirmed checker `2.5.2`, ruleset `2026.12.1`, and remediation schema `9`:
+
+- The deterministic upload, audit, remediation and download flow produced identical bytes to the local result. Failed uploads preserved the previous download; reset and request guards behaved as expected.
+- Synthetic shapes and a chart received descriptions. Repeating shapes used prompt version 3's cached description and produced identical bytes. A simpler chart was explicitly left undescribed.
+- In a mixed synthetic PDF, the validator rejected a logo description for quoted text. The next Figure still received a description, the language repair was verified, and the unresolved logo kept WCAG criterion 1.1.1 failed.
+- A page-sized raster was marked `needs_ocr` before generation. The AI checks preserved extracted text, image bytes, and page content streams; previews and remediated downloads were unavailable after session reset.
+
+These are functional checks, not a measure of description accuracy. No customer PDF was sent to the model, and the customer's exact inputs have not been retested on Azure. The authenticated live API was not exercised; no API key was retrieved.
 
 ## Verified Azure deployment (2.5.1)
 
