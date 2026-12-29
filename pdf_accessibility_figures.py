@@ -285,13 +285,13 @@ def figure_context(
     return context, language
 
 
-def figure_image_guard(target: FigureImage, png: bytes) -> str | None:
+def figure_image_guard(target: FigureImage, png: bytes) -> tuple[str, str] | None:
     if target.page_coverage >= 0.65:
-        return "needs OCR: page-sized raster images are not described by this service."
+        return "needs_ocr", "needs OCR: page-sized raster images are not described by this service."
     with Image.open(BytesIO(png)) as image:
         width, height = image.size
         if min(width, height) < 32 or max(width, height) / min(width, height) >= 20:
-            return "Too little visual content to describe: image is tiny or extremely thin."
+            return "low_visual_content", "Too little visual content to describe: image is tiny or extremely thin."
         sample = image.convert("RGB")
         sample.thumbnail((128, 128))
         uniform = True
@@ -300,5 +300,5 @@ def figure_image_guard(target: FigureImage, png: bytes) -> str | None:
             close = sum(histogram[max(0, peak - 8):min(256, peak + 9)])
             uniform = uniform and close / (sample.width * sample.height) >= 0.98
         if uniform:
-            return "Too little visual content to describe: image is blank or nearly uniform."
+            return "low_visual_content", "Too little visual content to describe: image is blank or nearly uniform."
     return None

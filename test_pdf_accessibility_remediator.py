@@ -398,7 +398,7 @@ class AccessibilityRemediationTests(unittest.TestCase):
             second = audit_pdf(source)
 
         self.assertEqual(first.schema_version, 9)
-        self.assertEqual(first.checker_version, "2.5.1")
+        self.assertEqual(first.checker_version, "2.5.2")
         self.assertEqual(first.ruleset_version, "2026.12.1")
         self.assertEqual(first.file, "source.pdf")
         self.assertEqual(first.source_sha256, second.source_sha256)
@@ -1207,7 +1207,7 @@ class AccessibilityRemediationTests(unittest.TestCase):
             self.assertTrue(result["python_version"])
             self.assertTrue(result["pypdf_version"])
             self.assertEqual(result["langdetect_version"], "1.0.9")
-            self.assertEqual(result["checker_version"], "2.5.1")
+            self.assertEqual(result["checker_version"], "2.5.2")
             self.assertEqual(saved["rows"][0]["file"], "sample.pdf")
             self.assertTrue((outputs / "sample.pdf.json").is_file())
             self.assertTrue((outputs / "corpus-summary.csv").is_file())

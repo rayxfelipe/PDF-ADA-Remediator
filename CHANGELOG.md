@@ -4,6 +4,12 @@ Customer-visible improvements to the PDF Accessibility Checker and Remediator. V
 
 For current capabilities and limitations, see the [project overview](README.md). Implementation details and validation evidence are in the [developer guide](docs/developer-guide.md); earlier engineering notes remain in the [technical archive](docs/archive/technical-change-history.md).
 
+## Checker version 2.5.2 - not deployed
+
+- Accept small counts of visible chart and graphic elements without enabling transcription of chart values, years, identifiers, or personal details. Keep logo descriptions short and use rule-specific retry feedback for invalid responses.
+- Report local validation, provider rejection, provider unavailability and budget exhaustion separately. A rejected Figure no longer blocks later eligible Figures or discards verified deterministic repairs.
+- Keep scan and text-document safeguards, language repair, verification, and the shared generation limits. Cache and provenance integrity errors still fail closed. The WCAG ruleset and audit schema are unchanged.
+
 ## Checker version 2.5.1 - December 2, 2026
 
 ### AI safety and reliability

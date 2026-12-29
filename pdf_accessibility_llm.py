@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 from functools import wraps
 from io import BytesIO
 from time import perf_counter
-from typing import Any, Callable, ParamSpec, TypeVar
+from typing import Any, Callable, Literal, ParamSpec, TypeVar
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -53,7 +53,7 @@ from pdf_accessibility_audit import is_meaningful_alt
 
 
 logger = logging.getLogger(__name__)
-PROMPT_VERSION = "2"
+PROMPT_VERSION = "3"
 RESPONSE_SCHEMA_VERSION = "2"
 CACHE_VERSION = 2
 CACHE_TTL = timedelta(days=7)
@@ -78,6 +78,10 @@ _IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}")
 _VERSION = re.compile(r"(?:^|-)(\d{4}-\d{2}-\d{2}|\d{4})$")
 _ABSTAIN_REASONS = {"insufficient_detail", "ambiguous_content", "unreadable_text", "needs_ocr"}
 _CONTENT_KINDS = {"graphic", "logo", "chart", "text_document"}
+_VISUAL_COUNTS = {
+    "chart": re.compile(r"(?<!\S)[1-9][0-9]? (?:bars|lines|curves|columns|segments|slices|markers)\b", re.I),
+    "graphic": re.compile(r"(?<!\S)[1-9][0-9]? (?:shapes|circles|squares|rectangles|triangles|arrows|icons)\b", re.I),
+}
 _QUOTED_TEXT = re.compile(r'''["`“”«»‹›]|(?<!\w)['‘][^'’\n]+['’](?!\w)''')
 _TRANSCRIPTION = re.compile(
     r"\b(?:address(?:es)?|applicant(?:['’]s)?|signed|dated|"
@@ -102,25 +106,33 @@ Classify content_kind as graphic, logo, chart, or text_document. Scans, forms,
 letters, receipts, and text-heavy images are text_document: ALWAYS abstain with
 text null and reason "needs_ocr". No OCR or verified transcription is available.
 Never transcribe personal names, addresses, dates, amounts, identifiers, or
-OCR-like text. Do not quote visible text, labels, or context, or output digits.
+OCR-like text. Do not quote visible text, labels, or context.
 For charts, describe only visual pattern and layout, WITHOUT quoting unverified
-values, axis text, labels, or legends. Abstain if that cannot be done safely.
+values, axis text, labels, years, or legends. For charts and graphics, prefer
+counts in words; digits are allowed only as small counts of visible elements
+(for example, "4 bars" or "2 circles"), never as values read from the image.
+Abstain if a safe description is not possible.
 For logos, use a stable, concise name-style description of at most 125 characters,
-not a long visual narrative. A visually supported organization/brand name is
-permitted only for logos, never a person's name or an inferred identity.
+not a long visual narrative. Omit dates, digits and taglines. A visually supported
+organization/brand name is permitted only for logos, never a person's name or an
+inferred identity.
 Return exactly the required JSON object. Use status "described", reason
 "visible_content", and meaningful text of 4 to 1000 characters when justified.
 Otherwise use status "abstain", text null, and reason "insufficient_detail",
 "ambiguous_content", "unreadable_text", or "needs_ocr". Never return generic
 placeholder text. Include content_kind for both descriptions and abstentions.
 """
-_VALIDATION_FEEDBACK = """The previous response failed local schema/content validation.
-Return only the required JSON schema, including content_kind. Do not reproduce
-the previous output. Scans and text-heavy images MUST be text_document, abstain,
-text null, reason needs_ocr. Do not transcribe names, addresses, dates, amounts,
-identifiers, digits, or quoted text. Charts describe only visual pattern/layout;
-logos need a concise name-style description of at most 125 characters.
-"""
+_VALIDATION_FEEDBACK = {
+    "response_schema": "Return one JSON object with the required fields, including a supported content_kind.",
+    "text_document_requires_ocr": "For scans, forms and text-heavy images, abstain with null text and reason needs_ocr.",
+    "description_length": "Use 4 to 1000 characters for a description, or abstain if none is safe.",
+    "logo_length": "Describe the logo in at most 125 characters. Use a short name-style description; omit dates and taglines.",
+    "unverified_number": "Omit numeric labels, values, dates and identifiers. Use words for visible-element counts.",
+    "quoted_text": "Remove quotations and do not transcribe visible or contextual text.",
+    "possible_transcription": "Do not transcribe personal details, identifiers or other text. Describe visuals only, or abstain with needs_ocr for text-heavy content.",
+    "non_descriptive_text": "Provide a specific, factual visual description, not a placeholder or refusal message, or return an abstention.",
+    "invalid_characters": "Return valid text without control characters, or abstain.",
+}
 _RESPONSE_SCHEMA = {
     "type": "object",
     "properties": {
@@ -164,21 +176,39 @@ def _private_sdk_call(function: Callable[_P, _R]) -> Callable[_P, _R]:
     return wrapped
 
 
-class LlmServiceError(RuntimeError):
-    """Safe error; recovery permits deterministic fallback, never bypassing storage integrity."""
+GenerationFailureCode = Literal["validation_rejected", "provider_rejected", "provider_unavailable", "budget_exhausted"]
 
-    def __init__(self, message: str, status_code: int = 502, *, recoverable: bool = False) -> None:
+
+class LlmServiceError(RuntimeError):
+    """Only generation errors carry a reason code allowing deterministic fallback."""
+
+    def __init__(
+        self, message: str, status_code: int = 502, *,
+        reason_code: GenerationFailureCode | None = None, validation_rule: str | None = None,
+        stop_generation: bool = False,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
-        self.recoverable = recoverable
+        self.reason_code: GenerationFailureCode | None = reason_code
+        self.validation_rule = validation_rule
+        self.stop_generation = stop_generation
+
+    @property
+    def recoverable(self) -> bool:
+        return self.reason_code is not None
 
 
-class _InvalidModelContent(LlmServiceError):
-    """Only model JSON/schema/content validation may request a feedback retry."""
+class _InvalidModelContent(ValueError):
+    def __init__(self, rule: str) -> None:
+        super().__init__(rule)
+        self.rule = rule
 
 
 class _TransientProviderError(LlmServiceError):
     """A bounded provider retry, never a storage or provenance failure."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, reason_code="provider_unavailable")
 
 
 @dataclass(frozen=True)
@@ -188,10 +218,20 @@ class AltTextResult:
     provenance: dict[str, Any]
 
 
-def _failure(message: str, status_code: int = 503, *, recoverable: bool = False) -> LlmServiceError:
+def _failure(
+    message: str, status_code: int = 503, *,
+    reason_code: GenerationFailureCode | None = None, validation_rule: str | None = None,
+    stop_generation: bool = False,
+) -> LlmServiceError:
     # Do not log exceptions, SDK responses, or request data, even at debug level.
-    logger.warning(message)
-    return LlmServiceError(message, status_code, recoverable=recoverable)
+    if reason_code is None:
+        logger.warning(message)
+    else:
+        logger.warning("%s [%s]", message, validation_rule or reason_code)
+    return LlmServiceError(
+        message, status_code, reason_code=reason_code, validation_rule=validation_rule,
+        stop_generation=stop_generation,
+    )
 
 
 def _json_bytes(value: Any) -> bytes:
@@ -211,13 +251,10 @@ def _reject_constant(value: str) -> None:
     raise ValueError("Non-finite JSON value")
 
 
-def _read_json(raw: bytes | str, message: str, status_code: int) -> dict[str, Any]:
-    try:
-        value = json.loads(raw, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
-    except (ValueError, UnicodeDecodeError, RecursionError):
-        raise _failure(message, status_code) from None
+def _json_object(raw: bytes | str) -> dict[str, Any]:
+    value = json.loads(raw, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
     if not isinstance(value, dict):
-        raise _failure(message, status_code)
+        raise ValueError("Expected a JSON object")
     return value
 
 
@@ -273,30 +310,38 @@ def _model_version(value: str) -> str:
     return value
 
 
-def _validated_result(value: Any, status_code: int) -> tuple[str | None, str]:
-    message = "Alt-text response failed local validation."
+def _validated_result(value: Any) -> tuple[str | None, str]:
     if not isinstance(value, dict) or set(value) != {"status", "content_kind", "text", "reason"}:
-        raise _failure(message, status_code)
+        raise _InvalidModelContent("response_schema")
     status, text, reason = value["status"], value["text"], value["reason"]
     kind = value["content_kind"]
     if not isinstance(kind, str) or kind not in _CONTENT_KINDS:
-        raise _failure(message, status_code)
+        raise _InvalidModelContent("response_schema")
     if kind == "text_document" and not (status == "abstain" and text is None and reason == "needs_ocr"):
-        raise _failure(message, status_code)
+        raise _InvalidModelContent("text_document_requires_ocr")
     if status == "abstain" and text is None and isinstance(reason, str) and reason in _ABSTAIN_REASONS:
         return None, reason
     if status != "described" or reason != "visible_content" or not isinstance(text, str):
-        raise _failure(message, status_code)
+        raise _InvalidModelContent("response_schema")
     normalized = " ".join(text.split())
+    if not 4 <= len(text) <= MAX_ALT_CHARACTERS:
+        raise _InvalidModelContent("description_length")
+    if kind == "logo" and len(normalized) > MAX_LOGO_CHARACTERS:
+        raise _InvalidModelContent("logo_length")
+    count_pattern = _VISUAL_COUNTS.get(kind)
+    unverified_text = count_pattern.sub("", normalized) if count_pattern else normalized
+    if any(character.isnumeric() for character in unverified_text):
+        raise _InvalidModelContent("unverified_number")
+    if _QUOTED_TEXT.search(normalized):
+        raise _InvalidModelContent("quoted_text")
+    if _TRANSCRIPTION.search(normalized):
+        raise _InvalidModelContent("possible_transcription")
+    if any(unicodedata.category(character) in {"Cc", "Cs"} and character not in "\t\r\n" for character in text):
+        raise _InvalidModelContent("invalid_characters")
     generic = re.sub(r"[^\w\s]", "", normalized.casefold()).strip()
     generic = re.sub(r"^(?:(?:this is|an?|the|generic)\s+)+", "", generic)
     if (
-        not 4 <= len(text) <= MAX_ALT_CHARACTERS
-        or (kind == "logo" and len(normalized) > MAX_LOGO_CHARACTERS)
-        or any(character.isnumeric() for character in normalized)
-        or _QUOTED_TEXT.search(normalized)
-        or _TRANSCRIPTION.search(normalized)
-        or not is_meaningful_alt(normalized)
+        not is_meaningful_alt(normalized)
         or generic in {
             "image", "photo", "picture", "figure", "graphic", "chart", "diagram",
             "alt text", "description", "image description", "placeholder", "todo",
@@ -306,9 +351,8 @@ def _validated_result(value: Any, status_code: int) -> tuple[str | None, str]:
             "insert alt text here", "image not available", "unavailable",
         }
         or re.search(r"\b(?:i (?:cannot|can't|am unable)|(?:cannot|unable to) (?:describe|assist)|as an ai)\b", normalized, re.I)
-        or any(unicodedata.category(character) in {"Cc", "Cs"} and character not in "\t\r\n" for character in text)
     ):
-        raise _failure(message, status_code)
+        raise _InvalidModelContent("non_descriptive_text")
     return normalized, reason
 
 
@@ -395,7 +439,10 @@ class AltTextService:
             raise _failure("Alt-text private storage is unavailable.") from None
         if not isinstance(raw, bytes) or len(raw) > MAX_RECORD_BYTES or not isinstance(etag, str) or not etag:
             raise _failure("Alt-text storage record is invalid.")
-        return _read_json(raw, "Alt-text storage record is invalid.", 503), etag
+        try:
+            return _json_object(raw), etag
+        except (ValueError, RecursionError):
+            raise _failure("Alt-text storage record is invalid.") from None
 
     def _write_blob(
         self, name: str, record: dict[str, Any], etag: str | None, *, timeout: float = CALL_TIMEOUT,
@@ -418,7 +465,7 @@ class AltTextService:
     def _budget_timeout(self, deadline: float) -> float:
         remaining = deadline - perf_counter()
         if remaining <= 0:
-            raise _failure("Alt-text daily budget reservation timed out.")
+            raise _failure("Alt-text generation timed out before budget reservation.", 502, reason_code="provider_unavailable")
         return min(CALL_TIMEOUT, remaining)
 
     def _reserve_attempt(self, deadline: float) -> None:
@@ -437,7 +484,10 @@ class AltTextService:
                 ):
                     raise _failure("Alt-text daily budget record is invalid.")
             if count >= DAILY_ATTEMPT_LIMIT:
-                raise _failure("The daily alt-text generation budget has been reached.", 429, recoverable=True)
+                raise _failure(
+                    "The daily alt-text generation budget has been reached.", 429,
+                    reason_code="budget_exhausted", stop_generation=True,
+                )
             if self._write_blob(
                 name, {"schema_version": 1, "date": day, "attempts": count + 1}, etag,
                 timeout=self._budget_timeout(deadline),
@@ -469,7 +519,10 @@ class AltTextService:
             self._validate_provider_identity(provenance, status_code=503)
         except (ValueError, TypeError, KeyError, OverflowError):
             raise _failure("Alt-text cache record failed validation.") from None
-        alt, reason = _validated_result(record["result"], 503)
+        try:
+            alt, reason = _validated_result(record["result"])
+        except _InvalidModelContent:
+            raise _failure("Alt-text cache content failed validation.") from None
         if provenance.get("content_kind") != record["result"]["content_kind"]:
             raise _failure("Alt-text cache content provenance is invalid.")
         if self._now() >= expires:
@@ -505,20 +558,20 @@ class AltTextService:
     def _provider_result(self, response: Any) -> tuple[dict[str, Any], dict[str, Any]]:
         choices = getattr(response, "choices", None)
         if not isinstance(choices, list) or len(choices) != 1:
-            raise _failure("Alt-text provider returned an invalid response.", 502)
+            raise _failure("Alt-text provider returned an invalid response.", 502, reason_code="validation_rejected", validation_rule="response_envelope")
         choice = choices[0]
         finish = getattr(choice, "finish_reason", None)
         if finish == "content_filter":
-            raise _failure("Alt-text provider filtered the response.", 502)
+            raise _failure("Alt-text provider filtered the response.", 502, reason_code="provider_rejected")
         if finish == "length":
-            raise _failure("Alt-text provider response was truncated.", 502)
+            raise _failure("Alt-text provider response was truncated.", 502, reason_code="validation_rejected", validation_rule="response_truncated")
         message = getattr(choice, "message", None)
         if getattr(message, "refusal", None):
-            raise _failure("Alt-text provider declined to describe the image.", 502)
+            raise _failure("Alt-text provider declined to describe the image.", 502, reason_code="provider_rejected")
         if (
             finish != "stop" or getattr(message, "tool_calls", None) or getattr(message, "function_call", None)
         ):
-            raise _failure("Alt-text provider returned an invalid response.", 502)
+            raise _failure("Alt-text provider returned an invalid response.", 502, reason_code="validation_rejected", validation_rule="response_envelope")
         usage = getattr(response, "usage", None)
         model = getattr(response, "model", None)
         provenance = {
@@ -531,13 +584,12 @@ class AltTextService:
         self._validate_provider_identity(provenance, status_code=502)
         content = getattr(message, "content", None)
         if not isinstance(content, str) or len(content) > 8192:
-            raise _InvalidModelContent("Alt-text response failed local validation.", 502, recoverable=True)
+            raise _InvalidModelContent("response_schema")
         try:
-            result = _read_json(content, "Alt-text provider returned malformed JSON.", 502)
-            alt, _ = _validated_result(result, 502)
-        except LlmServiceError:
-            # This scope contains only JSON/schema/content checks, not provenance.
-            raise _InvalidModelContent("Alt-text response failed local validation.", 502, recoverable=True) from None
+            result = _json_object(content)
+        except (ValueError, RecursionError):
+            raise _InvalidModelContent("response_schema") from None
+        alt, _ = _validated_result(result)
         result["text"] = alt
         provenance["content_kind"] = result["content_kind"]
         return result, provenance
@@ -562,12 +614,12 @@ class AltTextService:
             if perf_counter() >= deadline:
                 if failure is not None:
                     raise failure from None
-                raise _failure("Alt-text generation timed out.", 502, recoverable=True)
+                raise _failure("Alt-text generation timed out.", 502, reason_code="provider_unavailable")
             self._reserve_attempt(deadline)
             call_started = perf_counter()
             timeout = min(CALL_TIMEOUT, deadline - call_started)
             if timeout <= 0:
-                raise _failure("Alt-text generation timed out.", 502, recoverable=True)
+                raise _failure("Alt-text generation timed out.", 502, reason_code="provider_unavailable")
             try:
                 try:
                     response = client.chat.completions.create(
@@ -578,32 +630,43 @@ class AltTextService:
                         **settings, timeout=timeout,
                     )
                 except (APIConnectionError, ServiceRequestError, ServiceResponseError):
-                    raise _TransientProviderError(
-                        "Alt-text provider request failed or timed out.", 502, recoverable=True,
-                    ) from None
+                    raise _TransientProviderError("Alt-text provider request failed or timed out.") from None
                 except APIStatusError as exc:
-                    if exc.status_code == 429 or 500 <= exc.status_code <= 599:
-                        raise _TransientProviderError(
-                            "Alt-text provider is temporarily unavailable.", 502, recoverable=True,
+                    if exc.status_code in {408, 429} or 500 <= exc.status_code <= 599:
+                        raise _TransientProviderError("Alt-text provider is temporarily unavailable.") from None
+                    if exc.status_code in {401, 403, 404}:
+                        raise _failure(
+                            "Alt-text provider access or deployment is unavailable.", 502,
+                            reason_code="provider_unavailable", stop_generation=True,
                         ) from None
-                    raise _failure("Alt-text provider rejected the request.", 502) from None
+                    raise _failure("Alt-text provider rejected the request.", 502, reason_code="provider_rejected") from None
                 except APIResponseValidationError:
-                    raise _failure("Alt-text provider returned an invalid response.", 502) from None
+                    raise _failure("Alt-text provider returned an invalid response.", 502, reason_code="validation_rejected", validation_rule="response_envelope") from None
                 except ClientAuthenticationError:
-                    raise _failure("Alt-text provider authentication is unavailable.") from None
+                    raise _failure(
+                        "Alt-text provider authentication is unavailable.", reason_code="provider_unavailable",
+                        stop_generation=True,
+                    ) from None
                 if perf_counter() >= call_started + timeout:
-                    raise _TransientProviderError("Alt-text generation timed out.", 502, recoverable=True)
+                    raise _TransientProviderError("Alt-text generation timed out.")
                 result = self._provider_result(response)
                 if perf_counter() >= deadline:
-                    raise _TransientProviderError("Alt-text generation timed out.", 502, recoverable=True)
+                    raise _TransientProviderError("Alt-text generation timed out.")
                 return result
-            except (_TransientProviderError, _InvalidModelContent) as exc:
-                failure = exc
+            except _InvalidModelContent as exc:
+                failure = _failure("Alt-text response failed local validation.", 502, reason_code="validation_rejected", validation_rule=exc.rule)
+                if attempt + 1 < MAX_GENERATION_ATTEMPTS and perf_counter() < deadline:
+                    # Send the failed rule, never the rejected text or provider details.
+                    messages = [*messages, {"role": "user", "content": _VALIDATION_FEEDBACK[exc.rule]}]
+                    continue
+                raise failure from None
+            except _TransientProviderError as exc:
+                repeated = failure is not None and failure.reason_code == "provider_unavailable"
+                failure = _failure(
+                    str(exc), exc.status_code, reason_code="provider_unavailable", stop_generation=repeated,
+                )
                 if attempt + 1 == MAX_GENERATION_ATTEMPTS or perf_counter() >= deadline:
-                    raise _failure(str(exc), exc.status_code, recoverable=exc.recoverable) from None
-                if isinstance(exc, _InvalidModelContent):
-                    # Send fixed feedback, never echo rejected text or provider details.
-                    messages = [*messages, {"role": "user", "content": _VALIDATION_FEEDBACK}]
+                    raise failure from None
         assert failure is not None
         raise failure
 
@@ -631,10 +694,10 @@ class AltTextService:
         refused, filtered, or truncated responses raise LlmServiceError instead.
         content_kind is carried only in provenance. At most two budgeted model
         attempts share a thirty-second deadline and fifteen-second call timeouts.
-        Only JSON/schema/content validation receives one fixed-feedback retry;
+        JSON/schema/content validation receives one rule-specific feedback retry;
         transient failures share the same attempt limit. SDK retries are disabled.
-        Exhausted transient/content failures and budget exhaustion are recoverable;
-        storage, cache, and provider-provenance failures always remain fail-closed.
+        Generation rejections, outages and budget exhaustion permit deterministic fallback;
+        storage, cache, and provider-provenance failures remain fail-closed.
         """
         started = perf_counter()
         if not isinstance(context, str) or not isinstance(language, str) or not re.fullmatch(

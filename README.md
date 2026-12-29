@@ -8,7 +8,7 @@ The application helps you understand what improved and which issues remain. It i
 
 **[Open the test app](https://app-ada-remediator-poc-33f3poc.azurewebsites.net)**
 
-The pilot release is **checker version 2.5.1**, addressing the November customer feedback. This is the application's version number, not a WCAG success criterion.
+The last verified hosted release is **checker version 2.5.1**. The **2.5.2** hotfix in this repository is not deployed. These are application version numbers, not WCAG success criteria.
 
 1. **Upload a PDF** using the file picker or drag and drop. The default limit is 20 MB.
 2. **Review the accessibility report** to see detected issues and coverage limitations.
@@ -33,8 +33,8 @@ Not every detected issue can be repaired automatically. If no supported fix is a
 
 Use only documents approved for upload and Azure AI processing. For a positive AI test, choose a PDF with existing Figure tags and clearly associated upright raster images. Each safe Figure is processed independently; an unsupported image no longer blocks progress on other safe Figures, but unresolved images keep the overall alt-text check failed.
 
-1. **Establish a baseline.** Upload the original PDF, leave the AI consent box unchecked, and select **Yes, apply remediation**. Download the result before clearing the session. This uses deterministic repairs only.
-2. **Test AI on the same original.** Select **Home / New upload**, upload the original again, and select the **Allow Azure AI** checkbox before applying remediation. Descriptions are applied automatically after validation; there is no separate approval queue.
+1. **Establish a baseline.** Upload the test input, leave the AI consent box unchecked, and select **Yes, apply remediation**. Download the result before clearing the session. This uses deterministic repairs only.
+2. **Test AI on the same input.** Select **Home / New upload**, upload the same PDF again, and select the **Allow Azure AI** checkbox before applying remediation. For a positive test, use a tagged copy with existing Figure associations and no meaningful AI alt text; an untagged original is a negative test. Descriptions are applied automatically after validation; there is no separate approval queue.
 3. **Review the actual descriptions.** In **AI alt-text outcomes and provenance**, compare each applied description with its source thumbnail and document context. Outcomes say **Generated and applied; accuracy not verified**, not that the wording has been proven correct. Meaningful existing alternatives should remain unchanged.
 4. **Save the evidence.** Download the remediated PDF and the [JSON report](https://app-ada-remediator-poc-33f3poc.azurewebsites.net/remediation.json) in the same active browser session, before selecting **Home / New upload**. Review the PDF's appearance and reading experience in your accessibility tools as well.
 
@@ -46,7 +46,7 @@ Additional checks for this release:
 - Page-sized raster images are left unresolved as **needs OCR**. A page description is not a substitute for its text. Image-dominated pages with fewer than 200 extracted characters are conservatively flagged; this can also flag full-page photographs.
 - Spanish documents with a missing or incorrect document language should use the corrected language for new descriptions.
 - More than eight eligible missing descriptions should produce bounded partial progress, not an HTTP 400. Remaining Figures stay unresolved.
-- A transient generation failure should leave a readable failed AI outcome while retaining verified deterministic repairs. Cache, provenance, or verification failures still preserve the previous download.
+- In 2.5.2, a locally invalid description or provider content rejection affects only its Figure. The report distinguishes these cases from a provider outage or exhausted budget. Verified deterministic repairs are retained; cache, provenance, or verification failures still preserve the previous download.
 
 When reporting a problem, include the checker version, browser, time and time zone, whether AI was selected, the displayed error or provenance run ID, and the expected versus actual result. Share source PDFs, output PDFs, and reports only through an approved channel.
 
@@ -66,7 +66,7 @@ AI alt text is a constrained pilot:
 
 - **Document limit:** at most eight eligible Figures are selected for description per request, in document order. Further Figures remain unresolved. Low-content and page-sized raster guards run before model calls.
 - **Shared limits:** 100 uncached model attempts per UTC day, including retries, and two simultaneous AI remediations per application process. Busy requests return HTTP 429. Generation-budget exhaustion is reported in the AI outcomes while deterministic repairs remain available. Cached responses do not consume new generation attempts.
-- **Safe output scope:** no OCR is added. Generated descriptions must not transcribe unverified personal details, identifiers, dates, amounts, or chart values from images. Charts receive qualitative descriptions; logos are constrained to short descriptions. These guards reduce risk but do not prove semantic accuracy.
+- **Safe output scope:** no OCR is added. Generated descriptions must not transcribe unverified personal details, identifiers, dates, amounts, or chart values from images. In 2.5.2, charts and graphics can include small counts of visible elements (such as “4 bars”), not data values or labels. Logos remain limited to 125 characters, with targeted feedback if the response is too long. These guards reduce risk but do not prove semantic accuracy.
 - **Unsupported inputs:** untagged scans, missing Figure associations, grouped/vector/inline/Form images, and cropped, mirrored, rotated, layered, or other unsupported presentations remain unresolved. The app does not describe potentially different raw pixels.
 
 The current release does not generate document titles, semantic tags, or searchable text for scanned pages. It also does not fully verify description accuracy, reading order, visual contrast, or assistive-technology usability. Qualified accessibility and assistive-technology review remains necessary for a complete evaluation.

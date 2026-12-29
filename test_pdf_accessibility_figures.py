@@ -345,12 +345,59 @@ class FigureAltRemediationTests(unittest.TestCase):
                 with patch.object(service, "describe", wraps=service.describe) as describe:
                     report = remediate_pdf(source, output, alt_text_service=service)
                 self.assertEqual(describe.call_args.args[2], "es-MX" if declaration == "es-MX" else "es")
-                with patch.object(service, "describe", side_effect=LlmServiceError("synthetic private detail", recoverable=True)):
+                with patch.object(service, "describe", side_effect=LlmServiceError(
+                    "synthetic private detail", reason_code="provider_unavailable", stop_generation=True,
+                )):
                     report = remediate_pdf(source, output, alt_text_service=service)
                 self.assertEqual(report.ai_items[0]["status"], "failed")
+                self.assertEqual(report.ai_items[0]["reason_code"], "provider_unavailable")
                 self.assertNotIn("synthetic private detail", json.dumps(report.ai_items))
                 self.assertEqual(next(w.after_status for w in report.wcag_results if w.criterion == "1.1.1"), "fail")
                 self.assertEqual(next(w.after_status for w in report.wcag_results if w.criterion == "3.1.1"), "pass")
+
+    def test_figure_local_rejection_does_not_depend_on_figure_order(self) -> None:
+        with TemporaryDirectory() as folder:
+            source, output = Path(folder) / "source.pdf", Path(folder) / "output.pdf"
+            _figure_writer(2).write(source)
+            for bad_index in (0, 1):
+                with self.subTest(bad_index=bad_index):
+                    service = _FakeAltService()
+                    accepted = service.describe(b"", "")
+                    rejected = LlmServiceError(
+                        "Unpublished response detail", reason_code="validation_rejected",
+                        validation_rule="unverified_number",
+                    )
+                    responses: list[AltTextResult | LlmServiceError] = [accepted, accepted]
+                    responses[bad_index] = rejected
+                    with patch.object(service, "describe", side_effect=responses) as describe:
+                        report = remediate_pdf(source, output, alt_text_service=service)
+                    self.assertEqual(describe.call_count, 2)
+                    failed = report.ai_items[bad_index]
+                    self.assertEqual(failed["reason_code"], "validation_rejected")
+                    self.assertEqual(failed["validation_rule"], "unverified_number")
+                    self.assertNotIn("Unpublished response detail", failed["reason"])
+                    self.assertGreaterEqual(failed["elapsed_ms"], 0)
+                    self.assertEqual(report.ai_items[1 - bad_index]["status"], "applied")
+                    self.assertEqual(next(w.after_status for w in report.wcag_results if w.criterion == "1.1.1"), "fail")
+                    figures = figure_elements(PdfReader(output))
+                    self.assertFalse(figures[bad_index].get("/Alt"))
+                    self.assertTrue(figures[1 - bad_index].get("/Alt"))
+
+    def test_shared_budget_exhaustion_marks_later_figures_skipped(self) -> None:
+        with TemporaryDirectory() as folder:
+            source, output = Path(folder) / "source.pdf", Path(folder) / "output.pdf"
+            _figure_writer(2).write(source)
+            service = _FakeAltService()
+            exception = LlmServiceError(
+                "Budget exhausted", 429, reason_code="budget_exhausted", stop_generation=True,
+            )
+            with patch.object(service, "describe", side_effect=exception) as describe:
+                report = remediate_pdf(source, output, alt_text_service=service)
+            describe.assert_called_once()
+            self.assertEqual(report.ai_items[0]["reason_code"], "budget_exhausted")
+            self.assertEqual(report.ai_items[1]["status"], "unresolved")
+            self.assertEqual(report.ai_items[1]["reason_code"], "skipped_after_failure")
+            self.assertEqual(report.ai_items[1]["blocked_by"], "budget_exhausted")
 
     def test_browser_and_api_ai_require_opt_in_and_failures_preserve_download(self) -> None:
         service = _FakeAltService()
@@ -377,7 +424,9 @@ class FigureAltRemediationTests(unittest.TestCase):
             client = build_opener(HTTPCookieProcessor(CookieJar()))
             try:
                 stream = BytesIO()
-                _figure_writer().write(stream)
+                writer = _figure_writer()
+                del writer._root_object["/Lang"]
+                writer.write(stream)
                 body = b'--figure-test\r\nContent-Disposition: form-data; name="pdf"; filename="synthetic.pdf"\r\nContent-Type: application/pdf\r\n\r\n' + stream.getvalue() + b"\r\n--figure-test--\r\n"
                 with client.open(Request(base + "/upload-pdf", data=body, headers={"Content-Type": "multipart/form-data; boundary=figure-test"}), timeout=15) as response:
                     document = response.read().decode()
@@ -407,8 +456,6 @@ class FigureAltRemediationTests(unittest.TestCase):
                     other_session.open(base + "/figure-preview?index=0", timeout=10)
                 self.assertEqual(private_preview.exception.code, 404)
                 private_preview.exception.close()
-                with client.open(base + "/remediated.pdf", timeout=10) as response:
-                    previous = response.read()
                 for consent in (False, True):
                     headers = {
                         "Content-Type": "multipart/form-data; boundary=figure-test",
@@ -436,7 +483,23 @@ class FigureAltRemediationTests(unittest.TestCase):
                     self.assertEqual(api_busy.exception.code, 429)
                     api_busy.exception.close()
                     slots.release.assert_not_called()
-                service.fail_generation = True
+                rejection = LlmServiceError("Private filter detail", reason_code="provider_rejected")
+                with patch.object(service, "describe", side_effect=rejection):
+                    with client.open(Request(base + "/remediate", data=urlencode({"token": token.group(1), "allow_ai": "true"}).encode()), timeout=20) as response:
+                        self.assertEqual(response.status, 200)
+                        recovery_html = response.read().decode()
+                    self.assertIn("The AI provider declined this Figure", recovery_html)
+                    self.assertNotIn("Private filter detail", recovery_html)
+                    with client.open(base + "/remediation.json", timeout=10) as response:
+                        recovered = json.load(response)
+                    self.assertEqual(recovered["ai_items"][0]["reason_code"], "provider_rejected")
+                    self.assertEqual([a["action_id"] for a in recovered["actions"]], ["set-document-language"])
+                    with client.open(base + "/remediated.pdf", timeout=10) as response:
+                        previous = response.read()
+                    self.assertTrue(PdfReader(BytesIO(previous)).root_object.get("/Lang"))
+                    with client.open(Request(base + "/api/remediate", data=body, headers=headers), timeout=20) as response:
+                        self.assertEqual(response.read(), previous)
+                service.fail_provenance = True
                 with self.assertRaises(HTTPError) as failed:
                     client.open(Request(base + "/remediate", data=urlencode({"token": token.group(1), "allow_ai": "true"}).encode()), timeout=20)
                 self.assertEqual(failed.exception.code, 502)

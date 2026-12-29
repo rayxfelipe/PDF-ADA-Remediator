@@ -361,15 +361,33 @@ class AltTextServiceTests(unittest.TestCase):
                 self.assertFalse(any(name.startswith("cache/") for name in self.container.records))
 
     def test_chart_can_describe_pattern_and_layout_without_transcription(self) -> None:
-        text = "Bars rise across the chart beside a contrasting downward curve."
-        self.create.return_value = _response(text, content_kind="chart")
-        result = self.service.describe(self.image, "")
-        self.assertEqual(result.alt_text, text)
-        self.assertEqual(result.provenance["content_kind"], "chart")
-        prompt = self.create.call_args.kwargs["messages"][0]["content"]
-        self.assertIn("WITHOUT quoting unverified", prompt)
-        self.assertIn("No OCR or verified transcription", prompt)
-        self.assertIn("identify or name people", prompt)
+        for kind, text in (
+            ("chart", "4 bars rise across the chart beside a contrasting downward curve."),
+            ("graphic", "2 circles sit above a row of blue squares."),
+        ):
+            with self.subTest(kind=kind):
+                self.create.return_value = _response(text, content_kind=kind)
+                result = self.service.describe(self.image, kind)
+                self.assertEqual(result.alt_text, text)
+                self.assertEqual(result.provenance["content_kind"], kind)
+                self.assertTrue(self.service.describe(self.image, kind).provenance["cache_hit"])
+        self.assertEqual(self.create.call_count, 2)
+
+    def test_numeric_labels_dates_and_values_are_not_visual_counts(self) -> None:
+        for text in (
+            "The 4 bars show quarterly requests for 2026.",
+            "The tallest bar shows 30 permits.",
+            "The final bar shows an increase of 4 points.",
+            "The chart shows a value of 37.2 bars.",
+        ):
+            with self.subTest(text=text):
+                self.create.return_value = _response(text, content_kind="chart")
+                error = self.assert_service_error(502, lambda: self.service.describe(self.image, text))
+                self.assertEqual(error.reason_code, "validation_rejected")
+                self.assertEqual(error.validation_rule, "unverified_number")
+                self.assertFalse(error.stop_generation)
+        self.assertEqual(self.create.call_count, 8)
+        self.assertFalse(any(name.startswith("cache/") for name in self.container.records))
 
     def test_concise_logo_descriptions_remain_context_keyed(self) -> None:
         text = "Example Organization logo"
@@ -390,9 +408,28 @@ class AltTextServiceTests(unittest.TestCase):
         self.assertEqual(self.service.describe(self.image, "allowed").alt_text, text)
         self.create.return_value = _response(text + "x", content_kind="logo")
         error = self.assert_service_error(502, lambda: self.service.describe(self.image, "too long"))
-        self.assertTrue(error.recoverable)
+        self.assertEqual(error.validation_rule, "logo_length")
         self.assertEqual(self.create.call_count, 3)
         self.assertEqual(self.container.decoded(self.budget_name())["attempts"], 3)
+
+    def test_logo_recovers_from_length_or_year_with_targeted_feedback(self) -> None:
+        description = "Example Organization seal with a shield and wreath."
+        for rejected, rule, feedback in (
+            (description + " " + "Long visual narrative. " * 5, "logo_length", "at most 125 characters"),
+            (description + " Founded 1781.", "unverified_number", "Omit numeric labels, values, dates and identifiers"),
+        ):
+            with self.subTest(rule=rule):
+                self.setUp()
+                self.create.side_effect = [_response(rejected, content_kind="logo"), _response(description, content_kind="logo")]
+                with self.assertLogs(llm.logger, level="WARNING") as logs:
+                    result = self.service.describe(self.image, "")
+                self.assertEqual(result.alt_text, description)
+                self.assertEqual(self.create.call_count, 2)
+                retry = self.create.call_args.kwargs["messages"][-1]["content"]
+                self.assertIn(feedback, retry)
+                self.assertNotIn(rejected, retry)
+                self.assertIn(rule, " ".join(logs.output))
+                self.assertNotIn(rejected, " ".join(logs.output))
 
     def test_one_validation_retry_uses_fixed_feedback_without_echoing_rejected_output(self) -> None:
         rejected = "Applicant name: SAMPLE APPLICANT."
@@ -412,37 +449,42 @@ class AltTextServiceTests(unittest.TestCase):
         requests = [call.kwargs for call in self.create.call_args_list]
         self.assertEqual(len(requests), 2)
         self.assertEqual(len(requests[0]["messages"]), 2)
-        self.assertEqual(requests[1]["messages"][-1], {"role": "user", "content": llm._VALIDATION_FEEDBACK})
+        self.assertEqual(requests[1]["messages"][-1], {
+            "role": "user", "content": llm._VALIDATION_FEEDBACK["possible_transcription"],
+        })
         self.assertNotIn(rejected, json.dumps(requests))
         self.assertNotIn(rejected.encode(), self.container.records[self.cache_name()][0])
         self.assertEqual(result.provenance["content_kind"], "text_document")
 
     def test_validation_and_transient_retries_share_the_two_attempt_limit(self) -> None:
         connection = APIConnectionError(request=httpx.Request("POST", ENDPOINT))
-        for replies, recoverable in (
-            ([_response("image"), connection], True),
-            ([connection, _response("image")], True),
-            ([_response("image"), _response(finish="content_filter")], False),
+        for replies, code in (
+            ([_response("image"), connection], "provider_unavailable"),
+            ([connection, _response("image")], "validation_rejected"),
+            ([_response("image"), _response(finish="content_filter")], "provider_rejected"),
         ):
-            with self.subTest(recoverable=recoverable, replies=replies):
+            with self.subTest(code=code):
                 self.setUp()
                 self.create.side_effect = [*replies, _response()]
                 error = self.assert_service_error(502, lambda: self.service.describe(self.image, ""))
-                self.assertIs(error.recoverable, recoverable)
+                self.assertEqual(error.reason_code, code)
+                self.assertFalse(error.stop_generation)
                 self.assertEqual(self.create.call_count, 2)
                 self.assertEqual(self.container.decoded(self.budget_name())["attempts"], 2)
                 self.assertFalse(any(name.startswith("cache/") for name in self.container.records))
 
     def test_invalid_generic_refused_filtered_truncated_or_tool_results_are_not_cached(self) -> None:
-        cases = [
-            (_response("image"), 2), (_response("A generic image."), 2),
-            (_response("placeholder"), 2), (_response("Not applicable"), 2),
-            (_response("I cannot assist with that image."), 2),
-            (_response("A blue square.\ud800"), 2),
-            (_response(None), 2), (_response(DESCRIPTION, status="abstain", reason="ambiguous_content"), 2),
-            (_response("x" * 1001), 2), (_response(finish="content_filter"), 1), (_response(finish="length"), 1),
-            (_response(model="vision-model-2025-05-01"), 1),
-        ]
+        cases: list[tuple[SimpleNamespace, int, str | None]] = [(response, 2, "validation_rejected") for response in (
+            _response("image"), _response("A generic image."), _response("placeholder"), _response("Not applicable"),
+            _response("I cannot assist with that image."), _response("A blue square.\ud800"),
+            _response(None), _response(DESCRIPTION, status="abstain", reason="ambiguous_content"),
+            _response("x" * 1001),
+        )]
+        cases.extend([
+            (_response(finish="content_filter"), 1, "provider_rejected"),
+            (_response(finish="length"), 1, "validation_rejected"),
+            (_response(model="vision-model-2025-05-01"), 1, None),
+        ])
         for mutation in ("bad_json", "extra_key", "duplicate_key", "refusal", "tool", "missing_usage"):
             response = _response()
             message = response.choices[0].message
@@ -460,13 +502,14 @@ class AltTextServiceTests(unittest.TestCase):
                 message.tool_calls = [{"name": "untrusted_tool"}]
             else:
                 response.usage = None
-            cases.append((response, 2 if mutation in {"bad_json", "extra_key", "duplicate_key"} else 1))
-        for response, attempts in cases:
-            with self.subTest(response=response):
+            code = None if mutation == "missing_usage" else "provider_rejected" if mutation == "refusal" else "validation_rejected"
+            cases.append((response, 2 if mutation in {"bad_json", "extra_key", "duplicate_key"} else 1, code))
+        for response, attempts, code in cases:
+            with self.subTest(attempts=attempts, code=code):
                 self.setUp()
                 self.create.return_value = response
                 error = self.assert_service_error(502, lambda: self.service.describe(self.image, ""))
-                self.assertIs(error.recoverable, attempts == 2)
+                self.assertEqual(error.reason_code, code)
                 self.assertFalse(any(name.startswith("cache/") for name in self.container.records))
                 self.assertEqual(self.create.call_count, attempts)
                 self.assertEqual(self.container.decoded(self.budget_name())["attempts"], attempts)
@@ -507,7 +550,7 @@ class AltTextServiceTests(unittest.TestCase):
             APITimeoutError(request=request), APIConnectionError(request=request),
             ServiceRequestError("private connection details"), ServiceResponseError("private response details"),
             *(APIStatusError("private provider details", response=httpx.Response(code, request=request), body=None)
-              for code in (429, 500, 503, 599)),
+              for code in (408, 429, 500, 503, 599)),
         ]
         for failure in failures:
             for exhausted in (False, True):
@@ -516,7 +559,8 @@ class AltTextServiceTests(unittest.TestCase):
                     self.create.side_effect = [failure, failure if exhausted else _response(), _response()]
                     if exhausted:
                         error = self.assert_service_error(502, lambda: self.service.describe(self.image, ""))
-                        self.assertTrue(error.recoverable)
+                        self.assertEqual(error.reason_code, "provider_unavailable")
+                        self.assertTrue(error.stop_generation)
                         self.assertIsNone(error.__cause__)
                         self.assertNotIn("private", str(error))
                         self.assertFalse(any(name.startswith("cache/") for name in self.container.records))
@@ -529,18 +573,20 @@ class AltTextServiceTests(unittest.TestCase):
     def test_auth_bad_requests_and_sdk_envelope_validation_are_not_retried(self) -> None:
         request = httpx.Request("POST", ENDPOINT)
         failures = [
-            *(APIStatusError("private rejection", response=httpx.Response(code, request=request), body=None)
-              for code in (400, 401, 403, 404, 408, 422)),
-            ClientAuthenticationError("private credential details"),
-            APIResponseValidationError(response=httpx.Response(200, request=request), body={"private": "details"}),
+            *((APIStatusError("private rejection", response=httpx.Response(code, request=request), body=None),
+               "provider_unavailable" if code in {401, 403, 404} else "provider_rejected")
+              for code in (400, 401, 403, 404, 422)),
+            (ClientAuthenticationError("private credential details"), "provider_unavailable"),
+            (APIResponseValidationError(response=httpx.Response(200, request=request), body={"private": "details"}), "validation_rejected"),
         ]
-        for failure in failures:
-            with self.subTest(failure=type(failure).__name__):
+        for failure, code in failures:
+            with self.subTest(failure=type(failure).__name__, code=code):
                 self.setUp()
                 self.create.side_effect = failure
                 with self.assertRaises(llm.LlmServiceError) as caught:
                     self.service.describe(self.image, "")
-                self.assertFalse(caught.exception.recoverable)
+                self.assertEqual(caught.exception.reason_code, code)
+                self.assertEqual(caught.exception.stop_generation, code == "provider_unavailable")
                 self.assertNotIn("private", str(caught.exception))
                 self.assertIsNone(caught.exception.__cause__)
                 self.create.assert_called_once()
@@ -560,7 +606,8 @@ class AltTextServiceTests(unittest.TestCase):
                 self.container.put(self.budget_name(), {"schema_version": 1, "date": "2026-11-16", "attempts": 99})
                 self.create.side_effect = [first, _response()]
                 error = self.assert_service_error(429, lambda: self.service.describe(self.image, ""))
-                self.assertTrue(error.recoverable)
+                self.assertEqual(error.reason_code, "budget_exhausted")
+                self.assertTrue(error.stop_generation)
                 self.create.assert_called_once()
                 self.assertEqual(self.container.decoded(self.budget_name())["attempts"], 100)
                 self.assertFalse(any(name.startswith("cache/") for name in self.container.records))
@@ -636,7 +683,7 @@ class AltTextServiceTests(unittest.TestCase):
                 elapsed = 14
                 return _response("image")
             self.assertEqual(kwargs["timeout"], 5)
-            self.assertEqual(kwargs["messages"][-1]["content"], llm._VALIDATION_FEEDBACK)
+            self.assertEqual(kwargs["messages"][-1]["content"], llm._VALIDATION_FEEDBACK["non_descriptive_text"])
             elapsed = 29
             return _response()
 

@@ -2,7 +2,7 @@
 
 This guide covers setup, interfaces, implementation boundaries, and release-validation evidence. For an introduction and the browser walkthrough, start with the [project overview](../README.md). See the [changelog](../CHANGELOG.md) for customer-facing release notes.
 
-This repository contains a standalone Python application that deterministically checks PDF files, applies a limited set of safe remediations, and verifies the resulting PDF with the same ruleset. Version 2.5.1 hardens the optional vision-generated Figure alternatives introduced in 2.5.0; the application, not the model, performs and verifies every PDF edit.
+This repository contains a standalone Python application that deterministically checks PDF files, applies a limited set of safe remediations, and verifies the resulting PDF with the same ruleset. The application, not the model, performs and verifies every PDF edit.
 
 Deterministic auditing and remediation do not require an LLM, Microsoft Foundry, an external accessibility service, or an external audit report. AI requires an explicitly enabled backend and per-request consent; an audit never invokes the model.
 
@@ -100,7 +100,7 @@ Human and assistive-technology review remains necessary for semantic quality, re
 
 ### Current validation behavior
 
-The source checker is 2.5.1 (ruleset 2026.12.1, schema 9). The deployment evidence below identifies verified hosted builds. Partial-coverage criterion passes are explicitly labeled **Pass (partial coverage)** in both reports. Bookmarks can satisfy multi-page bypass-navigation prerequisites, image-only/scan-suspect pages fail the OCR prerequisite even in a mixed document, and placeholder/filename titles and field labels are rejected more strictly.
+The source checker is 2.5.2 (unchanged ruleset 2026.12.1 and schema 9). The deployment evidence below identifies verified hosted builds. Partial-coverage criterion passes are explicitly labeled **Pass (partial coverage)** in both reports. Bookmarks can satisfy multi-page bypass-navigation prerequisites, image-only/scan-suspect pages fail the OCR prerequisite even in a mixed document, and placeholder/filename titles and field labels are rejected more strictly.
 
 Image inventory counts painted occurrences, including nested Form XObjects and inline images, rather than unused resource entries. `images`, `informative_images`, and `artifact_images` distinguish total painted occurrences from non-Artifact and explicitly decorative content. Existing Artifact markings exclude those images from the Figure-alt requirement, not from scanned-page detection. Figure alternatives must contain 4-1000 characters, include letters, and not be generic placeholders or filenames. These syntactic validators do not establish description accuracy. Malformed image-content inspection is reported as an input error, not silently counted as zero.
 
@@ -261,7 +261,9 @@ Without per-request consent, remediation stays deterministic even on an AI-enabl
 - At most eight eligible missing descriptions are selected per request, in Figure order; remaining Figures stay unresolved. Guarded images do not consume these slots. The document planning deadline is 90 seconds; an in-flight bounded provider request may complete after that deadline, but no later Figure generation starts.
 - Two simultaneous AI remediations per application process, shared by browser and API. Excess requests return HTTP 429 before image decoding. This is not a distributed concurrency limit.
 - A Blob ETag-controlled budget reserves at most 100 uncached model attempts per UTC day across instances sharing this container. Failed attempts are not refunded; cache hits remain available after exhaustion.
-- Model generation has at most two attempts within a shared 30-second deadline, with transient transport/429/5xx retry or validation feedback, not hidden SDK retries. Each attempt reserves budget; intervening budget-storage time consumes that deadline. Initial cache lookup and final persistence are outside it. Storage connection/read timeouts and retry counts remain bounded, but a synchronous transport that ignores its timeout cannot be forcibly cancelled.
+- Model generation has at most two attempts within a shared 30-second deadline, with retry on transient transport/408/429/5xx or targeted feedback on JSON/schema/content validation, not hidden SDK retries. Each attempt reserves budget; intervening budget-storage time consumes that deadline. Initial cache lookup and final persistence are outside it. Storage connection/read timeouts and retry counts remain bounded, but a synchronous transport that ignores its timeout cannot be forcibly cancelled.
+- Figure outcomes expose a safe `reason_code` and `elapsed_ms` for attempted descriptions (including cache and retry time). Local validation failures also include a `validation_rule`. `validation_rejected` and `provider_rejected` allow later Figures to be processed. Repeated outages, service access failures, budget exhaustion or document limits stop later generation without discarding verified deterministic repairs. Cache, storage, model identity, provenance, and PDF verification failures remain fail-closed.
+- Prompt v3 permits small visible-element counts for charts and graphics; it does not permit transcribing unverified values, years, quoted labels, or personal details. Logos remain limited to 125 characters and get length-specific feedback when rejected. The prompt change invalidates prior responses without changing the model-response schema.
 - Private response caching lasts seven days. The key includes normalized image/context hashes, language, endpoint/deployment/model pin, prompt/schema versions, and explicit generation settings. Temperature zero and a fixed seed are recorded but do not guarantee identical generation after cache expiry. Prompt/schema contract changes must bump version constants. Conditional writes return the canonical winner on races. Context-independent logo alias reuse remains future work.
 - Cache/provenance do not persist input images, page text/context, or source PDFs. They do persist generated text, hashes, language, model/prompt/schema identifiers, request/response identifiers, usage, and per-action outcomes.
 - Private cache, provenance, and daily-budget blobs have seven-day lifecycle rules. Cache expiry is checked on reads; physical lifecycle deletion is asynchronous. Session reset deletes the browser output, not those blobs.
@@ -297,6 +299,14 @@ az deployment group create `
 ```
 
 For application rollback, disable AI with `ADA_LLM_ENABLED=false` and restore the previous verified image by exact digest. The 2.5.1 rollback target is the 2.5.0 digest below; 2.4.2 remains the non-AI baseline. This does not delete private AI resources, their fixed networking costs, or retained derived content. Do not delete shared networking or existing hosting resources as part of application rollback.
+
+## Local verification (2.5.2)
+
+- 98 unit tests passed, including browser/API fallback and Figure-order regression tests. Pyright and dependency checks passed.
+- All 173 available inputs were rechecked without AI against the retained 2.5.1 corpus: 172 succeeded, the same corrupt input failed, and every per-file result row matched. There were no repeatability or hash invariant failures and no criterion or repair-action changes.
+- Offline replay used 17 synthetic cases and 15 bundled PDF copies from the December review. With mocked responses, 14 Figure alternatives applied to the seven letter copies after concise retries, and all eight scans remained guarded without a model call. The bundled copies are not byte-identical to the recorded live inputs; this does not establish live description quality or rerun the customer's exact 157-file set.
+
+2.5.2 has not been deployed.
 
 ## Verified Azure deployment (2.5.1)
 

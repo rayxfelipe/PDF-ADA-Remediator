@@ -39,7 +39,15 @@ from pdf_accessibility_ui import APP_STYLES, app_footer, app_header
 from pdf_accessibility_figures import (
     FigureImage, figure_context, figure_image_guard, figure_image_png, figure_image_targets,
 )
-from pdf_accessibility_llm import AltTextService, LlmServiceError
+from pdf_accessibility_llm import AltTextService, GenerationFailureCode, LlmServiceError
+
+
+_GENERATION_FAILURE_REASONS: dict[GenerationFailureCode, str] = {
+    "validation_rejected": "The generated response failed validation and was not applied.",
+    "provider_rejected": "The AI provider declined this Figure. No description was applied.",
+    "provider_unavailable": "The AI provider was unavailable for this Figure. No description was applied.",
+    "budget_exhausted": "The shared daily AI generation budget was reached. No description was applied.",
+}
 
 
 @dataclass(frozen=True)
@@ -559,54 +567,80 @@ def _plan_figure_alts(
     resolved_language: str | None = None,
 ) -> tuple[list[_FigureAltChange], list[dict[str, Any]]]:
     bindings, unresolved = figure_image_targets(reader, include_described=True)
+    items = [{**item, "reason_code": "unsupported_figure"} for item in unresolved]
     if len(bindings) != before.evidence["informative_images"]:
-        unresolved.append({
+        items.append({
             "target": "Document",
             "status": "unresolved",
+            "reason_code": "unsupported_figure",
             "reason": "Some informative images have unsupported or ambiguous Figure associations. Safe Figures are processed independently; unresolved content prevents a complete alt-text pass.",
         })
     pending = [image for image in bindings if not is_meaningful_alt(image.before)]
     if pending and before.evidence["text_extraction_errors"]:
         raise ValueError("AI remediation requires reliable text extraction for context and preservation checks.")
     changes: list[_FigureAltChange] = []
-    items = list(unresolved)
     page_text: dict[int, str] = {}
     attempts = 0
     deadline = monotonic() + 90
-    unavailable = False
+    stopped_by: GenerationFailureCode | None = None
     for image in pending:
         target = {"target": image.target, "figure_index": image.figure_index, "page_index": image.page_index}
-        if unavailable or monotonic() >= deadline:
-            items.append({**target, "status": "failed", "reason": "AI generation stopped after a service failure or the document time limit; no description was applied."})
+        if stopped_by is not None:
+            items.append({
+                **target, "status": "unresolved", "reason_code": "skipped_after_failure", "blocked_by": stopped_by,
+                "reason": "AI generation stopped for this request; this Figure was not sent to AI.",
+            })
+            continue
+        if monotonic() >= deadline:
+            items.append({
+                **target, "status": "unresolved", "reason_code": "document_time_limit",
+                "reason": "The document time limit was reached; this Figure was not sent to AI.",
+            })
             continue
         if attempts >= service.max_images_per_document:
-            items.append({**target, "status": "unresolved", "reason": "The eight-Figure generation limit was reached; this Figure was not sent to AI."})
+            items.append({
+                **target, "status": "unresolved", "reason_code": "figure_limit",
+                "reason": "The eight-Figure generation limit was reached; this Figure was not sent to AI.",
+            })
             continue
         try:
             png = figure_image_png(reader, image)
         except ValueError as exc:
-            items.append({**target, "status": "unresolved", "reason": str(exc)})
+            items.append({**target, "status": "unresolved", "reason_code": "unsupported_figure", "reason": str(exc)})
             continue
-        reason = figure_image_guard(image, png)
-        if reason is not None:
-            items.append({**target, "status": "unresolved", "reason": reason})
+        guard = figure_image_guard(image, png)
+        if guard is not None:
+            code, reason = guard
+            items.append({**target, "status": "unresolved", "reason_code": code, "reason": reason})
             continue
         if image.page_index not in page_text:
             page_text[image.page_index] = reader.pages[image.page_index].extract_text() or ""
         context, language = figure_context(reader, image, default_language, page_text[image.page_index], resolved_language)
         attempts += 1
+        started = monotonic()
         try:
             result = service.describe(png, context, language)
         except LlmServiceError as exc:
-            if not exc.recoverable:
+            failure_code = exc.reason_code
+            if failure_code is None:
                 raise
-            unavailable = True
-            items.append({**target, "status": "failed", "reason": "AI generation was unavailable or its budget was exhausted; no description was applied."})
+            if exc.stop_generation:
+                stopped_by = failure_code
+            outcome = {
+                **target, "status": "failed", "reason_code": failure_code,
+                "reason": _GENERATION_FAILURE_REASONS[failure_code],
+                "elapsed_ms": round((monotonic() - started) * 1000),
+            }
+            if exc.validation_rule is not None:
+                outcome["validation_rule"] = exc.validation_rule
+            items.append(outcome)
             continue
         item: dict[str, Any] = {
             **target,
             "status": "abstained",
+            "reason_code": result.reason,
             "reason": result.reason,
+            "elapsed_ms": round((monotonic() - started) * 1000),
             "alt_text": result.alt_text,
             "provenance": result.provenance,
         }
@@ -870,7 +904,7 @@ def write_remediation_html(
         f"<tr><th scope=\"row\">{e(str(item['target']))}</th><td>{e(str(item['status']))}</td>"
         f"<td>{previews.get(item.get('figure_index'), 'Preview unavailable')}</td>"
         f"<td>{e(str(item.get('alt_text') or ''))}</td><td>{e(str(item['reason']))}"
-        f"<details><summary>Generation provenance</summary><pre>{e(json.dumps(item.get('provenance', {}), indent=2))}</pre></details></td></tr>"
+        f"<details><summary>Generation details</summary><pre>{e(json.dumps({key: item[key] for key in ('reason_code', 'validation_rule', 'blocked_by', 'elapsed_ms', 'provenance') if key in item}, indent=2))}</pre></details></td></tr>"
         for item in report.ai_items
     ) or '<tr><td colspan="5">No AI changes were requested or no eligible missing alternatives were found.</td></tr>'
     json_download = f'<a class="button secondary" href="{e(json_url, quote=True)}" download>Download report JSON</a>' if json_url else ""

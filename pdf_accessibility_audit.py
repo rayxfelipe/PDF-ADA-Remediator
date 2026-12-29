@@ -66,7 +66,7 @@ class AuditReport:
 
 WEIGHTS = {"critical": 10, "high": 7, "medium": 4, "low": 1}
 AUDIT_SCHEMA_VERSION = 9
-CHECKER_VERSION = "2.5.1"
+CHECKER_VERSION = "2.5.2"
 RULESET_VERSION = "2026.12.1"
 ACROBAT_RULE_IDS = (
     "ACR-DOC-001", "ACR-DOC-002", "ACR-DOC-003", "ACR-DOC-004",
